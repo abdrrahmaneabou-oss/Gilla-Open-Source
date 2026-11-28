@@ -1,0 +1,63 @@
+name: Xbox APK delta
+on:
+  workflow_dispatch:
+  push:
+    branches: [xbox-native]
+    paths: ['native-xbox/delta-request.txt']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  delta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: native-xbox/delta-request.txt
+          sparse-checkout-cone-mode: false
+      - name: Download exact signed APK artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r OLD NEW < native-xbox/delta-request.txt
+          [[ "$OLD" =~ ^[0-9]+$ && "$NEW" =~ ^[0-9]+$ && "$OLD" != "$NEW" ]]
+          mkdir -p work/old work/new delta
+          gh run download "$OLD" --repo "${{ github.repository }}" --name GillaRedux-Xbox-Native --dir work/old
+          gh run download "$NEW" --repo "${{ github.repository }}" --name GillaRedux-Xbox-Native --dir work/new
+          test -s work/old/GillaRedux-Xbox-Native.apk
+          test -s work/new/GillaRedux-Xbox-Native.apk
+      - name: Install xdelta3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xdelta3
+      - name: Produce and verify byte-identical APK delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r OLD NEW < native-xbox/delta-request.txt
+          SRC=work/old/GillaRedux-Xbox-Native.apk
+          DST=work/new/GillaRedux-Xbox-Native.apk
+          PATCH="delta/Gilla-${OLD}-to-${NEW}.xdelta"
+          xdelta3 -e -S none -D -A -B 536870912 -s "$SRC" "$DST" "$PATCH"
+          xdelta3 -d -D -R -s "$SRC" "$PATCH" work/reconstructed.apk
+          cmp "$DST" work/reconstructed.apk
+          {
+            echo "Verified: reconstructed APK is byte-identical to target."
+            echo "Source run: $OLD"
+            echo "Target run: $NEW"
+            echo "Source SHA256: $(sha256sum "$SRC" | cut -d' ' -f1)"
+            echo "Target SHA256: $(sha256sum "$DST" | cut -d' ' -f1)"
+            echo "Reconstructed SHA256: $(sha256sum work/reconstructed.apk | cut -d' ' -f1)"
+            echo "Patch SHA256: $(sha256sum "$PATCH" | cut -d' ' -f1)"
+            echo "Target bytes: $(stat -c%s "$DST")"
+            echo "Patch bytes: $(stat -c%s "$PATCH")"
+          } | tee delta/verification.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gilla-Xdelta-Verified
+          path: delta/
+          compression-level: 0
+          retention-days: 14
