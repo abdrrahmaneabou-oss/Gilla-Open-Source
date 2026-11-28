@@ -19,7 +19,7 @@ public sealed class XboxRig : MonoBehaviour
     private Rigidbody body;
     private Transform head;
     private CapsuleCollider capsule;
-    private bool active, fromXR, autoBlocked, paused, blocked, wasBlocked;
+    private bool active, fromXR, autoBlocked, paused, blocked, wasBlocked, switching;
     private bool sprint, crouch, climbMode, climbing, chordLatched;
     private bool vrWasEnabled, gravityWas, kinematicWas, capsuleWasEnabled, capsuleWasTrigger;
     private RigidbodyConstraints constraintsWas;
@@ -128,7 +128,7 @@ public sealed class XboxRig : MonoBehaviour
     }
     private bool EnablePad(bool xr, Pad initial)
     {
-        if (rig == null || rig.headCollider == null || rig.bodyCollider == null ||
+        if (GameBusy() || rig == null || rig.headCollider == null || rig.bodyCollider == null ||
             rig.leftHandTransform == null || rig.rightHandTransform == null) return false;
         body = rig.GetComponent<Rigidbody>();
         if (body == null) return false;
@@ -156,7 +156,7 @@ public sealed class XboxRig : MonoBehaviour
                 t == rig.rightHandTransform || t.IsChildOf(rig.rightHandTransform) || rig.rightHandTransform.IsChildOf(t))
             { drivers.Add(driver); SavePose(t); driver.enabled = false; }
         }
-        fromXR = xr; active = true; blocked = false; wasBlocked = false;
+        fromXR = xr; active = true; blocked = false; wasBlocked = false; switching = false;
         sprint = crouch = climbMode = climbing = false;
         eyeHeight = Height;
         yaw = (Quaternion.Inverse(transform.rotation)*head.rotation).eulerAngles.y;
@@ -209,7 +209,7 @@ public sealed class XboxRig : MonoBehaviour
         foreach (Pose p in poses) if (p.t != null) { p.t.localPosition = p.p; p.t.localRotation = p.r; }
         foreach (Behaviour driver in drivers) if (driver != null) driver.enabled = true;
         poses.Clear(); drivers.Clear();
-        if (rig != null) { rig.enabled = vrWasEnabled; if (vrWasEnabled) rig.InitializeValues(); }
+        if (rig != null) { rig.enabled = vrWasEnabled; if (vrWasEnabled && rig.headCollider != null && rig.leftHandTransform != null && rig.rightHandTransform != null && rig.leftHandFollower != null && rig.rightHandFollower != null) rig.InitializeValues(); }
         Notice("XBOX OFF", "Original VR controls");
     }
     private bool GameBusy()
@@ -225,6 +225,7 @@ public sealed class XboxRig : MonoBehaviour
         bool nativeChord = native != null && n.start && n.back;
         bool xrChord = xrOK && ((xr.l3 && xr.r3) || (xr.x && xr.y));
         bool chord = nativeChord || xrChord;
+        switching = chord;
         if (!chord) { chordTime = 0f; chordLatched = false; }
         else if (!chordLatched)
         {
@@ -232,7 +233,7 @@ public sealed class XboxRig : MonoBehaviour
             if (chordTime >= 1.1f)
             {
                 chordLatched = true;
-                if (active) { DisablePad(true); return; }
+                if (active) { if (!GameBusy()) DisablePad(true); return; }
                 if (nativeChord) EnablePad(false,n); else EnablePad(true,xr);
                 return;
             }
@@ -244,7 +245,7 @@ public sealed class XboxRig : MonoBehaviour
             return;
         }
         if ((!fromXR && native == null) || (fromXR && !xrOK))
-        { DisablePad(false); return; }
+        { if (GameBusy()) { ClearMotion(); return; } DisablePad(false); return; }
         input = fromXR ? xr : n;
         blocked = GameBusy();
         if (blocked || chord)
@@ -302,8 +303,8 @@ public sealed class XboxRig : MonoBehaviour
     private bool Wall(bool right, out RaycastHit hit)
     {
         hit=default;
-        if (right ? rig.rightHandDisabled || !input.rb || GillaHands.Holding(1)!=null :
-                    rig.leftHandDisabled || !input.lb || GillaHands.Holding(0)!=null) return false;
+        if (right ? rig.rightHandDisabled || !input.rb || GillaHands.Holding(1)!=null || GillaHands.Reaches(1) :
+                    rig.leftHandDisabled || !input.lb || GillaHands.Holding(0)!=null || GillaHands.Reaches(0)) return false;
         Quaternion flat=transform.rotation*Quaternion.Euler(0f,yaw,0f);
         Vector3 origin=head.position + flat*new Vector3(right ? .23f : -.23f,-.22f,0f);
         Vector3 forward=Vector3.ProjectOnPlane(head.forward,Vector3.up).normalized;
@@ -321,7 +322,7 @@ public sealed class XboxRig : MonoBehaviour
         }
         if (rig.enabled) rig.enabled=false;
         if (body.isKinematic) return;
-        if (blocked) { body.useGravity=true; return; }
+        if (blocked || switching) { body.useGravity=true; return; }
         float h=Mathf.Max(.3f,eyeHeight);
         // Check clearance before standing; never expand the body into an overhead surface.
         if (!crouch && h>capsule.height*Mathf.Abs(capsule.transform.lossyScale.y)+.05f &&
@@ -380,8 +381,7 @@ public sealed class XboxRig : MonoBehaviour
     private void ApplyPose()
     {
         if (!active || head==null || GameBusy()) return;
-        head.position=transform.position+Vector3.up*eyeHeight;
-        head.rotation=transform.rotation*Quaternion.Euler(pitch,yaw,0f);
+        ApplyHead();
         SetHand(false,rig.leftHandTransform,rig.leftHandFollower,input.lt,leftOn,leftContact);
         SetHand(true,rig.rightHandTransform,rig.rightHandFollower,input.rt,rightOn,rightContact);
     }
@@ -399,8 +399,14 @@ public sealed class XboxRig : MonoBehaviour
         hand.position=desired; hand.rotation=head.rotation*Quaternion.Euler(-60f,0f,0f);
         if(follower!=null) { follower.position=desired; follower.rotation=hand.rotation; }
     }
-    private void LateUpdate() { if(active&&!paused&&!blocked) ApplyPose(); }
-    private void RenderPose() { if(active&&!paused&&!blocked) ApplyPose(); }
+    private void ApplyHead()
+    {
+        head.position=transform.position+Vector3.up*eyeHeight;
+        head.rotation=transform.rotation*Quaternion.Euler(pitch,yaw,0f);
+    }
+    private void LateUpdate() { if(active&&!paused&&!blocked&&!switching) ApplyPose(); }
+    // Before render, refresh only the head. No physics casts or input polling here.
+    private void RenderPose() { if(active&&!paused&&!blocked&&!switching&&head!=null&&!GameBusy()) ApplyHead(); }
 
     private void CreateDot()
     {
@@ -438,7 +444,7 @@ public sealed class XboxRig : MonoBehaviour
     private void OnApplicationPause(bool value)
     {
         paused=value; if(!active)return;
-        ClearMotion(); if(value&&body!=null&&!body.isKinematic&&!GameBusy())body.useGravity=true;
+        ClearMotion(); if(value&&body!=null&&!body.isKinematic&&!GameBusy()) { body.useGravity=true; Vector3 vel=body.linearVelocity; body.linearVelocity=new Vector3(0f,Mathf.Min(vel.y,0f),0f); }
         if(!value)
         {
             Gamepad pad=NativePad(); Pad xr; ReadXR(out xr);
