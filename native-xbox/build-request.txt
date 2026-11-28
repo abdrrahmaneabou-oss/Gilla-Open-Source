@@ -1,2 +1,2 @@
-REWRITE 01 — unchanged stage 1 controls; verified XDelta from user-confirmed build #31
-Delta base run: 46195685347
+REWRITE 01 diagnostic — preserve original collision update, jump Launch and stall traces; no additional controls
+Delta base run: 46198982811
