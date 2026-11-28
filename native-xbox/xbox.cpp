@@ -261,6 +261,7 @@ static void update(void* p,const void* info){
     // Keep original collision/history/hand-follow update alive. Controller
     // horizontal velocity is applied afterwards, never during a scripted launch.
     {Timing phase{"original Player.Update"};originalUpdate(p,info);}
+    if(session.player!=p||session.body!=body)return; // original update may hand off to KillCam
     if(scripted()||field<bool>(p,"disableMovement",true)||!alive(body)||!read(body,"get_isKinematic",kinematic)||kinematic){stop(false);return;}
     float nowGame=0;
     if(unbox(invoke(method(timeClass,"get_time",0)),nowGame)&&field<float>(p,"launchedUntil",-1.f)>nowGame){
