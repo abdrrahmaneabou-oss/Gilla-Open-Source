@@ -20,7 +20,7 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static final String BUILD="XBOX CONTROL 14 RIG HANDOFF";
+    private static final String BUILD="XBOX CONTROL 15 STABLE INPUT";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
@@ -29,6 +29,7 @@ public final class PadBridge {
     // Evidence per device: left primary/alias, right primary/alias.
     private static final SparseIntArray analogSeen=new SparseIntArray();
     private static volatile int keyCount=0,motionCount=0;
+    private static long lastPressureLog=0;
     private static final int L2=32768,R2=65536;
     private static volatile String lastKey="none",lastRawName="none";
     private static volatile int rawBit=0;
@@ -151,10 +152,12 @@ public final class PadBridge {
         InputDevice d=e.getDevice();
         if(d==null)return 0;
         InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());
-        if(range==null)range=d.getMotionRange(a);
         if(range==null)return 0;
         float v=e.getAxisValue(a);
-        return Float.isNaN(v)||Float.isInfinite(v)||Math.abs(v)<=range.getFlat()?0:Math.max(-1,Math.min(1,v));
+        if(Float.isNaN(v)||Float.isInfinite(v))return 0;
+        // Normalize to the actual reported positive/negative travel.
+        float max=v>=0?range.getMax():-range.getMin();
+        return max<=0||Math.abs(v)<=range.getFlat()?0:Math.max(-1,Math.min(1,v/max));
     }
     private static float trigger(MotionEvent e,int a){
         InputDevice d=e.getDevice();if(d==null)return -1f;
@@ -166,7 +169,7 @@ public final class PadBridge {
         return Float.isNaN(value)||Float.isInfinite(value)?-1f:Math.max(0,Math.min(1,value));
     }
     private static boolean has(MotionEvent e,int a) {
-        InputDevice d=e.getDevice(); return d!=null && d.getMotionRange(a)!=null;
+        InputDevice d=e.getDevice(); return d!=null && d.getMotionRange(a,e.getSource())!=null;
     }
     public static synchronized boolean motion(MotionEvent e) {
         if(!loaded || !pad(e.getSource()) || e.getActionMasked()!=MotionEvent.ACTION_MOVE)return false;
@@ -187,25 +190,35 @@ public final class PadBridge {
         // for every high-frequency stick/trigger event.
         float[] sample=motionStates.get(motionDevice);
         if(sample==null){sample=new float[7];motionStates.put(motionDevice,sample);}
-        sample[0]=axis(e,MotionEvent.AXIS_X);sample[1]=-axis(e,MotionEvent.AXIS_Y);
-        sample[2]=axis(e,rx);sample[3]=-axis(e,ry);
-        sample[4]=Math.max(0f,leftPressure);
-        sample[5]=Math.max(0f,rightPressure);sample[6]=flags;
+        // A motion event from another source is a partial snapshot, not
+        // a release of axes that are absent from that source.
+        if((flags&1)!=0){sample[0]=axis(e,MotionEvent.AXIS_X);sample[1]=-axis(e,MotionEvent.AXIS_Y);}
+        if((flags&2)!=0){sample[2]=axis(e,rx);sample[3]=-axis(e,ry);}
+        if((flags&4)!=0)sample[4]=leftPressure;
+        if((flags&8)!=0)sample[5]=rightPressure;
+        sample[6]=((int)sample[6])|flags;
         for(int i=0;i<4;i++){
             int owner=axisDevices[i];
             // Prefer a live trigger source with demonstrated fractional travel
             // over an unproven/binary source, even if that source is stuck at 1.
             int proofMask=i==2?3:i==3?12:0;
             boolean valid=(flags&(1<<i))!=0;
+            if(!valid)continue; // missing channel is not an explicit zero
             if(valid&&proofMask!=0&&(seen&proofMask)!=0&&(analogSeen.get(owner)&proofMask)==0)
                 axisDevices[i]=motionDevice;
-            else if(valid&&proofMask!=0&&owner>=0&&owner!=motionDevice&&(analogSeen.get(owner)&proofMask)!=0&&(seen&proofMask)==0){
-                // A binary secondary source must not steal a proven analog channel.
+            else if(valid&&proofMask!=0&&owner>=0&&owner!=motionDevice&&(analogSeen.get(owner)&proofMask)!=0){
+                // Lock a proven trigger to its device until removal or clear.
+                // Multiple virtual devices can mirror the same physical control.
             }else axisDevices[i]=chooseAxisOwner(owner,motionDevice,valid,level(motionStates.get(owner),i),level(sample,i));
         }
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
         if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(now-lastPressureLog>=250&&(leftPressure>0||rightPressure>0||sample[4]>0||sample[5]>0||Math.abs(sample[1])>.1f)){
+            lastPressureLog=now;
+            android.util.Log.i("GillaXbox",String.format(Locale.US,"PRESSURE_ANDROID device=%d source=%x L=(%.3f,%.3f)->%.3f R=(%.3f,%.3f)->%.3f proof=%x owners=%d/%d stick=%.3f/%.3f flags=%x",motionDevice,e.getSource(),lp,la,leftPressure,rp,ra,rightPressure,seen,axisDevices[2],axisDevices[3],sample[0],sample[1],flags));
+        }
         publishButtons();
         return false; // preserve Android/XR event delivery
     }

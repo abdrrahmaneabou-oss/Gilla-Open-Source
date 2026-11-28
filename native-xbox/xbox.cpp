@@ -186,7 +186,9 @@ static constexpr float HandYawRate=115.f,HandPitchRate=100.f;
 static constexpr float Rad=.017453292519943295f;
 static bool aimLeftHeld=false,aimRightHeld=false,sprintMoved=false;
 static float sprintNeutralTime=0;
-static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};aimLeftHeld=aimRightHeld=sprintMoved=false;sprintNeutralTime=0;}
+struct HandPoseCache {void* target=nullptr;void* follower=nullptr;Vec3 targetLocal{},followerLocal{};Quat targetRot{},followerRot{};bool valid=false;};
+static HandPoseCache handPose[2];
+static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};handPose[0]=HandPoseCache{};handPose[1]=HandPoseCache{};aimLeftHeld=aimRightHeld=sprintMoved=false;sprintNeutralTime=0;}
 static void* lookRotation=nullptr;
 static void* climbRay=nullptr;
 static void* hitClass=nullptr;
@@ -212,7 +214,11 @@ static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
 static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
-static Frame origKillFreeze=nullptr,origKillLate=nullptr;
+static Frame origKillFreeze=nullptr,origKillLate=nullptr,origKillFixed=nullptr,origAvatarLate=nullptr;
+static bool fixedMotionHooked=false;
+static Vec3 fixedWish{};
+static bool fixedWishReady=false;
+static void* avatarDriverClass=nullptr;
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -813,6 +819,7 @@ static void extendFloorSupport(void* p,void* cap,void* head){
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
+    fixedWishReady=false;fixedWish={};
     endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;clearPendingJump();
     // Restore geometry before reinitializing the original locomotion.
     restoreFloorSupport();
@@ -1328,6 +1335,45 @@ static void hand(void* p,bool right,void* head,const HandBasis& basis){
     if(method(api.object_get_class(p),"FollowerToHand",2)){
         void* a[]={follower,&target};call(p,"FollowerToHand",2,a);
     }else set(follower,"set_position",target);
+    auto& cache=handPose[right?1:0];
+    cache={t,follower,get<Vec3>(t,"get_localPosition"),get<Vec3>(follower,"get_localPosition"),
+           get<Quat>(t,"get_localRotation"),get<Quat>(follower,"get_localRotation"),true};
+}
+// Apply only the pose already validated by the original hand collision
+// query. Never rerun physics casts from a rendering callback.
+static void restoreHandPose(){
+    if(!active||scriptedSuspended||scopedCamera||!alive(localPlayer))return;
+    static unsigned conflicts=0;static auto last=MonoClock::now();
+    for(int i=0;i<2;i++){
+        const auto& q=handPose[i];if(!q.valid)continue;
+        auto t=field<void*>(localPlayer,i?"rightHandTransform":"leftHandTransform");
+        auto f=field<void*>(localPlayer,i?"rightHandFollower":"leftHandFollower");
+        if(t!=q.target||f!=q.follower||!alive(t)||!alive(f)||
+           field<bool>(localPlayer,i?"rightHandDisabled":"leftHandDisabled"))continue;
+        auto repair=[&](void* tr,Vec3 pos,Quat rot){
+            if(length(get<Vec3>(tr,"get_localPosition")+pos*(-1.f))>.002f){
+                ++conflicts;set(tr,"set_localPosition",pos);set(tr,"set_localRotation",rot);
+            }
+        };
+        repair(t,q.targetLocal,q.targetRot);repair(f,q.followerLocal,q.followerRot);
+    }
+    auto now=MonoClock::now();
+    if(now-last>=std::chrono::seconds(1)){
+        if(conflicts)LOG("HAND_POSE competing writes corrected=%u",conflicts);
+        conflicts=0;last=now;
+    }
+}
+static bool belongsTo(void* tr,void* root){
+    for(int i=0;i<24&&alive(tr);i++,tr=call(tr,"get_parent"))if(tr==root)return true;
+    return false;
+}
+static void avatarLate(void* driver,const void* info){
+    if(active&&!scriptedSuspended&&alive(localPlayer)&&alive(driver)){
+        auto head=transform(field<void*>(localPlayer,"headCollider"));
+        auto driverHead=field<void*>(driver,"headTarget");
+        if(alive(head)&&driverHead==head)restoreHandPose();
+    }
+    origAvatarLate(driver,info);
 }
 // Native walking replaces Player.Update, so its private VR pose history
 // otherwise becomes increasingly distant from the real rig. Turn() uses
@@ -1425,8 +1471,16 @@ static void updated(void* p,const void* info){
     if(fractionalTrigger(unityLT))unityPressureProof|=1;
     if(fractionalTrigger(unityRT))unityPressureProof|=2;
     bool useUnityLT=false,useUnityRT=false;
+    float androidLT=in.lt,androidRT=in.rt;
     in.lt=resolveTrigger(in.lt,bool(in.axes&4),bool(in.axes&16),unityLT,bool(unityPressureProof&1),useUnityLT);
     in.rt=resolveTrigger(in.rt,bool(in.axes&8),bool(in.axes&32),unityRT,bool(unityPressureProof&2),useUnityRT);
+    static auto pressureLog=MonoClock::now();static unsigned pressureFlips=0;static float previousLT=0,previousRT=0;
+    if(std::abs(in.lt-previousLT)>.8f||std::abs(in.rt-previousRT)>.8f)++pressureFlips;
+    previousLT=in.lt;previousRT=in.rt;
+    if(MonoClock::now()-pressureLog>=std::chrono::milliseconds(500)){
+        if(in.lt>0||in.rt>0||pressureFlips)LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f source=%c/%c flags=%x proof=%x jumps=%u",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,useUnityLT?'U':'A',useUnityRT?'U':'A',in.axes,unityPressureProof,pressureFlips);
+        pressureFlips=0;pressureLog=MonoClock::now();
+    }
     // A-down native grip snapshots must not override the actual selected
     // analog source if Unity supplied the pressure for that hand.
     if(useUnityLT)gripSelection&=~4u;
@@ -1563,7 +1617,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 14 RIG HANDOFF native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 15 STABLE INPUT native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1729,6 +1783,7 @@ static void updated(void* p,const void* info){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
     }
     if(climb.on){
+        fixedWishReady=false;
         // Keep both hands on the wall; manual hand offsets are retained for
         // resuming ordinary gameplay. Automatic climbing keeps both sticks in walk/look roles.
         if(!climb.mantle)climb.timeout+=dt;
@@ -1751,8 +1806,21 @@ static void updated(void* p,const void* info){
     if(dt>0&&mag(left)>.45f&&length(Vec3{v.x,0,v.z})<.10f){
         blockedFor+=dt;if(blockedFor>=.75f){LOG("MOTION held but slow: left %.2f %.2f LT %.2f aim=%d menu=%d axes=%X velocity %.2f %.2f",left.x,left.y,in.lt,leftAim,suppressActions,in.axes,v.x,v.z);blockedFor=0;}
     }else blockedFor=0;
-    float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
-    if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
+    fixedWish=wish;fixedWishReady=!jumped;
+    // Use the actual physics tick for horizontal movement, as DesktopTestRig
+    // does. Retain the old Update fallback if the fixed hook cannot install.
+    if(!fixedMotionHooked&&!jumped){
+        float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
+        v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;
+    }
+    static auto speedLog=MonoClock::now();static Vec3 speedPos{};static bool speedPosValid=false;
+    auto nowSpeed=MonoClock::now();
+    if(nowSpeed-speedLog>=std::chrono::milliseconds(750)){
+        auto pos=get<Vec3>(body,"get_position");float elapsed=std::chrono::duration<float>(nowSpeed-speedLog).count();
+        float moved=speedPosValid?length(Vec3{pos.x-speedPos.x,0,pos.z-speedPos.z})/elapsed:0;
+        if(mag(left)>.15f)LOG("WALK_MEASURE input=%.3f target=%.3f bodySpeed=%.3f travel=%.3f sprint=%d aim=%d fixed=%d damping=%.3f",mag(left),length(wish),length(Vec3{v.x,0,v.z}),moved,sprint,leftAim,fixedMotionHooked,get<float>(body,"get_linearDamping",-1));
+        speedPos=pos;speedPosValid=true;speedLog=nowSpeed;
+    }
     if(suppressActions||menuMode||climb.on)jumpBuffer=0;
     else if(!jumped&&(motionEdges&2))jumpBuffer=.25f;
     if(jumpBuffer>0&&!jumped){
@@ -1819,6 +1887,24 @@ static void killLate(void* k,const void* info){
     if(isLocalKillCam(k)&&get<bool>(k,"get_Busy"))suspendForKillCam(k);
     origKillLate(k,info);
 }
+// The original KillCam already has a FixedUpdate callback on the local rig.
+// Do not alter its original flying/death logic. Apply ordinary walking only
+// after the original callback and only when locomotion still owns the body.
+static void killFixed(void* k,const void* info){
+    origKillFixed(k,info);
+    if(!active||scriptedSuspended||!fixedWishReady||climb.on||!isLocalKillCam(k)||get<bool>(k,"get_Busy")||
+       field<float>(k,"flying")>0||!alive(localPlayer)||!get<bool>(localPlayer,"get_isActiveAndEnabled")||
+       field<bool>(localPlayer,"disableMovement"))return;
+    auto body=field<void*>(localPlayer,"playerRigidBody");
+    if(!alive(body)||get<bool>(body,"get_isKinematic",true))return;
+    Vec3 v;if(!readVelocity(body,v))return;
+    float dt=clamp(unbox<float>(invoke(method(timeClass,"get_fixedDeltaTime",0),nullptr),.02f),0,.05f);
+    Vec3 delta{fixedWish.x-v.x,0,fixedWish.z-v.z};
+    float n=length(delta),maxStep=60.f*dt;
+    if(n>maxStep&&n>.0001f)delta=delta*(maxStep/n);
+    v.x+=delta.x;v.z+=delta.z;
+    writeVelocity(body,v);
+}
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // TrackedPose also runs onBeforeRender. Do not let XR tracking overwrite
 // the local controller-driven hand targets; unrelated objects and inactive
@@ -1832,7 +1918,13 @@ static void posed(void* p,const void* info){
             bool right=node==5;
             auto target=field<void*>(localPlayer,right?"rightHandTransform":"leftHandTransform");
             auto follower=field<void*>(localPlayer,right?"rightHandFollower":"leftHandFollower");
-            if(head&&(tr==target||tr==follower)){return;}
+            auto root=transform(localPlayer);
+            // A TrackedPose can live on a parent or child of the actual
+            // hand target. Restrict suppression to the local hand branch.
+            if(head&&alive(root)&&tr!=root&&tr!=head&&belongsTo(tr,root)&&
+               !belongsTo(head,tr)&&
+               (tr==target||tr==follower||belongsTo(target,tr)||belongsTo(follower,tr)||
+                belongsTo(tr,target)||belongsTo(tr,follower)))return;
         }
     }
     bool ownHead=active&&p&&localPlayer&&field<int>(p,"node",-1)==3&&
@@ -1850,6 +1942,7 @@ static void posed(void* p,const void* info){
         // Rendering callbacks must not repeat physics queries.
         // Camera offset now belongs exclusively to the actual URP render scope.
         (void)localHead;
+        restoreHandPose();
     }
 }
 static bool pressed(const void* info){
@@ -1979,6 +2072,7 @@ static void install(){
         freecamClass=klass("","GillaFreecam");
         killcamClass=klass("","KillCam");
         monsterPlayerClass=klass("","MonsterPlayer");
+        avatarDriverClass=klass("","ApeAvatarDriver");
         skinnedRendererClass=klass("UnityEngine","SkinnedMeshRenderer");
         childRenderersMethod=exact(gameObjectClass,"GetComponentsInChildren",{"System.Type","System.Boolean"});
         findMenuObjects=exact(objectClass,"FindObjectsByType",{"System.Type","UnityEngine.FindObjectsSortMode"});
@@ -2011,6 +2105,8 @@ static void install(){
             installViewHook();
             hook(killcamClass,"Freeze",0,killFreeze,&origKillFreeze);
             hook(killcamClass,"LateUpdate",0,killLate,&origKillLate);
+            fixedMotionHooked=hook(killcamClass,"FixedUpdate",0,killFixed,&origKillFixed);
+            hook(avatarDriverClass,"LateUpdate",0,avatarLate,&origAvatarLate);
         }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;
@@ -2019,5 +2115,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 14 RIG HANDOFF native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 15 STABLE INPUT native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }

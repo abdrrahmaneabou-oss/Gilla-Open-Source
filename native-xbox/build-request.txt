@@ -1,2 +1,2 @@
-Build CONTROL 14 RIG HANDOFF — capture lifecycle, measured torso clearance, speed and jump calibration
-Delta base run: 46187050695
+Build CONTROL 15 STABLE INPUT — partial-axis preservation, hand pose ownership, fixed-step walking and telemetry
+Delta base run: 46187981053
