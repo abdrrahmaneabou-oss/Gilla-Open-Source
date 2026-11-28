@@ -786,24 +786,6 @@ static float aimAxis(float& angle,float input,float rate,float limit,float dt){
     angle=next;
     return std::abs(excess)<.0001f?0:clamp(excess/(rate*dt),-1,1);
 }
-// Radial reach and angular return are deliberately independent.
-// Do not start angular return at the hand-aim hysteresis threshold: an
-// analog trigger can still be physically pressed below that threshold.
-// Require the actual normalized trigger to be fully released.
-static bool handAngleMayReturn(float reach,bool stickNeutral){
-    return reach==0.f&&stickNeutral;
-}
-static float centerHandAngle(float angle,float dt){
-    if(angle==0.f||dt<=0.f)return angle;
-    // Continuous angular return only, never change radial extension.
-    float next=angle*std::exp(-18.f*dt);
-    return std::abs(next)<.25f?0.f:next;
-}
-static void recenterHand(int h,float rawReach,bool stickNeutral,float dt){
-    if(!handAngleMayReturn(rawReach,stickNeutral))return;
-    aims[h].yaw=centerHandAngle(aims[h].yaw,dt);
-    aims[h].pitch=centerHandAngle(aims[h].pitch,dt);
-}
 static Vec2 aimHand(int h,Vec2 stick,float dt){
     return {aimAxis(aims[h].yaw,stick.x,HandYawRate,HandYawLimit,dt),
             aimAxis(aims[h].pitch,stick.y,HandPitchRate,HandPitchLimit,dt)};
@@ -1422,7 +1404,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 11 RENDER SCOPE native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 12 ORIGINAL HANDS native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1533,12 +1515,6 @@ static void updated(void* p,const void* info){
     if(std::abs(camera.x)<.001f)camera.x=overflow.x;
     if(std::abs(camera.y)<.001f)camera.y=overflow.y;
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
-    // Restore angular offsets only after both controls for that hand are
-    // released. Leave CONTROL 08's analog reach assignment exactly intact.
-    if(!climb.on){
-        recenterHand(0,aims[0].reach,mag(left)==0.f,dt);
-        recenterHand(1,aims[1].reach,mag(look)==0.f,dt);
-    }
     // L3 arms sprint on click (including a click shorter than a frame).
     // No need to keep the stick physically pressed while moving.
     if(leftAim||climb.on||suppressActions){sprint=false;sprintMoved=false;sprintNeutralTime=0;}
@@ -1852,5 +1828,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 11 RENDER SCOPE native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 12 ORIGINAL HANDS native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
