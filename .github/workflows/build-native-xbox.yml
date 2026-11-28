@@ -24,6 +24,8 @@ jobs:
         with:
           sparse-checkout: native-xbox
           lfs: false
+      - name: Run stage 1 host regression tests
+        run: python3 native-xbox/tests/test_reduced_controls.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
