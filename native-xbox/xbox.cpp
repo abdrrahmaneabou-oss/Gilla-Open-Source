@@ -76,7 +76,12 @@ struct Api {
     void*(*value_box)(void*,void*);
 } api{};
 static void *playerClass=nullptr,*objectClass=nullptr,*timeClass=nullptr,*physicsClass=nullptr,
-    *killClass=nullptr,*freeClass=nullptr,*hitClass=nullptr,*sphereCast=nullptr;
+    *killClass=nullptr,*freeClass=nullptr,*hitClass=nullptr,*sphereCast=nullptr,*sweepTest=nullptr;
+using Clock=std::chrono::steady_clock;
+struct Timing {
+    const char* name;Clock::time_point start=Clock::now();
+    ~Timing(){auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();if(ms>=80)LOG("STALL %s %lld ms",name,(long long)ms);}
+};
 static void* klass(const char* ns,const char* name){
     size_t count=0;auto list=api.domain_get_assemblies(api.domain_get(),&count);
     for(size_t i=0;list&&i<count;i++)
@@ -179,22 +184,30 @@ static bool start(void* player,void* body,void* cap,void* head){
     session={player,body,cap,head,enabled,trigger,signedAngle(angle.y),bounded(signedAngle(angle.x),-85,85),0};
     LOG("Stage 1 controller active");return true;
 }
+static bool floorHit(void* player,void* cap,unsigned char* storage){
+    auto boxed=api.value_box(hitClass,storage);if(!boxed)return false;
+    auto normal=field<V3>(boxed,"m_Normal");
+    int id=field<int>(boxed,"m_Collider",0),bodyId=0,headId=0;
+    return valid(normal)&&normal.y>=.5f&&id&&read(cap,"GetInstanceID",bodyId)&&
+       read(field<void*>(player,"headCollider"),"GetInstanceID",headId)&&id!=bodyId&&id!=headId;
+}
 static bool ground(void* player,void* body,void* cap){
     if(!sphereCast||!hitClass)return false;
     Bounds b{};
     if(!read(cap,"get_bounds",b)||!valid(b.center)||!valid(b.extents)||b.extents.y<=0)return false;
     float radius=bounded(std::min(b.extents.x,b.extents.z)*.65f,.035f,.2f);
     V3 origin{b.center.x,b.center.y-b.extents.y+radius+.18f,b.center.z},down{0,-1,0};
-    float distance=.36f;int mask=~0x1F34,ignore=1;
+    float distance=.36f;int mask=-5893,ignore=1; // Original KillCam solid mask.
     alignas(16) unsigned char storage[128]={};
     void* args[]={&origin,&radius,&down,storage,&distance,&mask,&ignore};
-    bool hit=false;if(!unbox(invoke(sphereCast,nullptr,args),hit)||!hit)return false;
-    auto boxed=api.value_box(hitClass,storage);if(!boxed)return false;
-    auto normal=field<V3>(boxed,"m_Normal");
-    if(!valid(normal)||normal.y<.5f)return false;
-    int id=field<int>(boxed,"m_Collider",0),bodyId=0,headId=0;
-    if(!id||!read(cap,"GetInstanceID",bodyId)||!read(field<void*>(player,"headCollider"),"GetInstanceID",headId))return false;
-    return id!=bodyId&&id!=headId;
+    bool hit=false;
+    if(unbox(invoke(sphereCast,nullptr,args),hit)&&hit&&floorHit(player,cap,storage))return true;
+    if(sweepTest){
+        std::memset(storage,0,sizeof(storage));distance=.22f;hit=false;
+        void* sweepArgs[]={&down,storage,&distance,&ignore};
+        if(unbox(invoke(sweepTest,body,sweepArgs),hit)&&hit&&floorHit(player,cap,storage))return true;
+    }
+    return false;
 }
 static bool look(V2 input,float dt){
     session.yaw=signedAngle(session.yaw+input.x*150.f*dt);
@@ -210,19 +223,28 @@ static bool walkAndJump(const Input& pad,float dt){
     velocity=moveToward(velocity,target,60.f*dt);
     session.jumpCooldown=std::max(0.f,session.jumpCooldown-dt);
     if(pad.jump){
-        bool gravity=false;int constraints=0;
-        V3 g{};
-        bool ok=session.jumpCooldown<=0&&velocity.y<=.5f&&
-          read(session.body,"get_useGravity",gravity)&&gravity&&
-          read(session.body,"get_constraints",constraints)&&!(constraints&4)&&
-          unbox(invoke(method(physicsClass,"get_gravity",0)),g)&&valid(g)&&g.y<0&&
-          ground(session.player,session.body,session.cap);
-        if(ok){velocity.y=std::sqrt(2.f*std::abs(g.y)*2.f);session.jumpCooldown=.35f;}
-        LOG("Stage 1 B jump %s",ok?"grounded":"not grounded/blocked");
+        bool gravity=false;int constraints=0;V3 g{};
+        bool bodyOk=read(session.body,"get_useGravity",gravity)&&read(session.body,"get_constraints",constraints);
+        bool gravityOk=unbox(invoke(method(physicsClass,"get_gravity",0)),g)&&valid(g)&&g.y<0;
+        bool support=ground(session.player,session.body,session.cap);
+        bool ok=session.jumpCooldown<=0&&velocity.y<=.5f&&bodyOk&&gravity&&!(constraints&4)&&gravityOk&&support;
+        LOG("JUMP request support=%d body=%d gravity=%d constraints=%d vy=%.3f cooldown=%.3f gravityAPI=%d",support,bodyOk,gravity,constraints,velocity.y,session.jumpCooldown,gravityOk);
+        if(ok){
+            velocity.y=std::sqrt(2.f*std::abs(g.y)*2.f);
+            float grace=.20f;void* args[]={&velocity,&grace};
+            auto launch=method(api.object_get_class(session.player),"Launch",2);
+            void* ex=nullptr;
+            if(launch){api.runtime_invoke(launch,session.player,args,&ex);if(!ex){session.jumpCooldown=.35f;LOG("JUMP original Launch called vy=%.3f",velocity.y);return true;}}
+            LOG("JUMP original Launch unavailable, velocity fallback");session.jumpCooldown=.35f;
+        }
     }
     return set(session.body,"set_linearVelocity",velocity);
 }
 static void update(void* p,const void* info){
+    Timing timing{"Player.Update total"};
+    static Clock::time_point last{};auto now=Clock::now();
+    if(last.time_since_epoch().count()&&now-last>std::chrono::milliseconds(500))LOG("STALL Update gap %lld ms",(long long)std::chrono::duration_cast<std::chrono::milliseconds>(now-last).count());
+    last=now;
     if(!ready.load(std::memory_order_acquire)||!p){originalUpdate(p,info);return;}
     if(invoke(method(playerClass,"get_Instance",0))!=p){originalUpdate(p,info);return;}
     Input pad=takeInput();
@@ -236,20 +258,30 @@ static void update(void* p,const void* info){
     }
     if(session.player&&(session.player!=p||session.body!=body||session.cap!=cap||session.head!=head))stop(false);
     if(!session.player&&!start(p,body,cap,head)){originalUpdate(p,info);return;}
+    // Keep original collision/history/hand-follow update alive. Controller
+    // horizontal velocity is applied afterwards, never during a scripted launch.
+    {Timing phase{"original Player.Update"};originalUpdate(p,info);}
+    if(scripted()||field<bool>(p,"disableMovement",true)||!alive(body)||!read(body,"get_isKinematic",kinematic)||kinematic){stop(false);return;}
+    float nowGame=0;
+    if(unbox(invoke(method(timeClass,"get_time",0)),nowGame)&&field<float>(p,"launchedUntil",-1.f)>nowGame){
+        if(pad.jump)LOG("JUMP deferred: original launch in progress");return;
+    }
     float dt=0;
     if(!unbox(invoke(method(timeClass,"get_deltaTime",0)),dt)||!std::isfinite(dt)||dt<=0)return;
     dt=std::min(dt,.05f);
-    if(!look(pad.look,dt)||!walkAndJump(pad,dt)){
-        LOG("Stage 1 engine call failed; restoring original control");stop(true);originalUpdate(p,info);
-    }
+    bool lookOk=false,walkOk=false;
+    {Timing phase{"controller camera"};lookOk=look(pad.look,dt);}
+    if(lookOk){Timing phase{"controller movement/jump"};walkOk=walkAndJump(pad,dt);}
+    if(!lookOk||!walkOk){LOG("Stage 1 engine call failed; restoring original control");stop(true);}
 }
 static void pose(void* p,const void* info){
-    originalPose(p,info);
+    Timing timing{"TrackedPose.Apply"};originalPose(p,info);
     if(!ready.load(std::memory_order_acquire)||!session.player||!p||field<int>(p,"node",-1)!=3)return;
     if(call(p,"get_transform")==session.head)set(session.head,"set_eulerAngles",V3{session.pitch,session.yaw,0});
 }
 static void snap(void* p,const void* info){if(!ready.load(std::memory_order_acquire)||!session.player)originalSnap(p,info);}
 static void freeze(void* p,const void* info){
+    Timing timing{"KillCam.Freeze"};LOG("GAME KillCam.Freeze entered");
     if(ready.load(std::memory_order_acquire)&&session.player&&field<void*>(p,"locomotion")==session.player){
         stop(false);takeInput();
     }
@@ -286,6 +318,7 @@ static void install(){
         uint32_t alignment=0;int32_t size=api.class_value_size(hitClass,&alignment);
         if(size>0&&size<=128&&alignment<=16)
             sphereCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
+        sweepTest=exact(klass("UnityEngine","Rigidbody"),"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
         bool ok=sphereCast&&hook(poseClass,"Apply",pose,&originalPose)&&hook(snapClass,"Update",snap,&originalSnap)&&
           hook(killClass,"Freeze",freeze,&originalFreeze)&&hook(playerClass,"Update",update,&originalUpdate);
         ready.store(ok,std::memory_order_release);
