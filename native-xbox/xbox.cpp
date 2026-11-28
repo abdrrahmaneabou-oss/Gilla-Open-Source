@@ -11,10 +11,12 @@
 #include <unordered_map>
 #include <string>
 #include <cstdint>
+#include <initializer_list>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
 struct Vec3 { float x=0,y=0,z=0; Vec3 operator+(Vec3 b)const{return{x+b.x,y+b.y,z+b.z};} Vec3 operator*(float f)const{return{x*f,y*f,z*f};} };
+struct Quat { float x=0,y=0,z=0,w=1; };
 struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0; bool present=false; };
 static Pad input;
 static std::mutex lock;
@@ -45,7 +47,17 @@ struct Api {
     void*(*object_unbox)(void*);
     void(*field_get_value)(void*,void*,void*);
     void(*field_set_value)(void*,void*,void*);
+    void(*field_static_get_value)(void*,void*);
     void*(*string_new)(const char*);
+    void*(*object_new)(void*);
+    const void*(*class_get_type)(void*);
+    void*(*type_get_object)(const void*);
+    void*(*class_get_methods)(void*,void**);
+    const char*(*method_get_name)(const void*);
+    uint32_t(*method_get_param_count)(const void*);
+    const void*(*method_get_param)(const void*,uint32_t);
+    char*(*type_get_name)(const void*);
+    void(*free_mem)(void*);
     void*(*thread_attach)(void*);
     void(*thread_detach)(void*);
 } api{};
@@ -59,6 +71,22 @@ static void* poseClass=nullptr;
 static void* gamepadClass=nullptr;
 static void* xrTrackingClass=nullptr;
 static void* xrDevicesClass=nullptr;
+static void* cameraClass=nullptr;
+static void* gameObjectClass=nullptr;
+static void* objectClass=nullptr;
+static void* physicsClass=nullptr;
+static void* prefsClass=nullptr;
+static void* freecamClass=nullptr;
+static void* killcamClass=nullptr;
+static void* thirdCam=nullptr;
+static void* thirdObject=nullptr;
+static void* baseCam=nullptr;
+static int baseMask=0;
+static bool maskSaved=false,thirdWanted=false,prefsLoaded=false,viewArmed=false;
+static float viewBlend=0;
+static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=1.3f;
+static constexpr int MirrorOnlyLayer=1<<10, FirstPersonLayer=1<<9;
+static void* cameraCast=nullptr;
 static constexpr float YawRate=150.f, PitchRate=100.f, PitchLimit=85.f;
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
@@ -105,6 +133,127 @@ template<typename T> static void put(void* o,const char* n,T v){
     if(!o)return;auto f=api.class_get_field_from_name(api.object_get_class(o),n);if(f)api.field_set_value(o,f,&v);
 }
 static void* transform(void* o){return call(o,"get_transform");}
+static bool alive(void* o){
+    if(!o)return false;
+    void* a[]={o};
+    auto m=method(objectClass,"op_Implicit",1);
+    return m&&unbox<bool>(invoke(m,nullptr,a));
+}
+static void* exact(void* c,const char* name,std::initializer_list<const char*> types){
+    if(!c||!api.class_get_methods||!api.method_get_param_count||!api.method_get_name||
+       !api.method_get_param||!api.type_get_name||!api.free_mem)return nullptr;
+    void* iter=nullptr;
+    while(auto m=api.class_get_methods(c,&iter)){
+        if(std::strcmp(api.method_get_name(m),name)||api.method_get_param_count(m)!=types.size())continue;
+        bool match=true;uint32_t i=0;
+        for(auto expected:types){
+            char* actual=api.type_get_name(api.method_get_param(m,i++));
+            if(!actual||std::strcmp(actual,expected))match=false;
+            if(actual)api.free_mem(actual);
+        }
+        if(match)return m;
+    }
+    return nullptr;
+}
+static float length(Vec3 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);}
+static void destroyThird(){
+    if(maskSaved&&alive(baseCam))set(baseCam,"set_cullingMask",baseMask);
+    if(alive(thirdCam))set(thirdCam,"set_enabled",false);
+    if(alive(thirdObject)){
+        void* a[]={thirdObject};invoke(method(objectClass,"Destroy",1),nullptr,a);
+    }
+    thirdCam=nullptr;thirdObject=nullptr;baseCam=nullptr;maskSaved=false;viewBlend=0;
+}
+static void loadView(){
+    if(prefsLoaded)return;
+    prefsLoaded=true;
+    if(!prefsClass||!api.string_new)return;
+    auto key=api.string_new("GillaXboxThirdPerson");
+    int def=0;void* a[]={key,&def};
+    thirdWanted=unbox<int>(invoke(method(prefsClass,"GetInt",2),nullptr,a))!=0;
+}
+static void saveView(){
+    if(!prefsClass||!api.string_new)return;
+    auto key=api.string_new("GillaXboxThirdPerson");
+    int value=thirdWanted?1:0;void* a[]={key,&value};
+    invoke(method(prefsClass,"SetInt",2),nullptr,a);
+    invoke(method(prefsClass,"Save",0),nullptr);
+}
+static bool createThird(void* original){
+    if(!alive(original)||!cameraClass||!gameObjectClass||!api.object_new||
+       !api.class_get_type||!api.type_get_object||!api.string_new||!cameraCast)return false;
+    auto add=exact(gameObjectClass,"AddComponent",{"System.Type"});
+    auto ctor=exact(gameObjectClass,".ctor",{"System.String"});
+    if(!add||!ctor||!method(cameraClass,"CopyFrom",1))return false;
+    thirdObject=api.object_new(gameObjectClass);
+    auto name=api.string_new("XboxThirdPersonCamera");
+    void* ca[]={name};invoke(ctor,thirdObject,ca);
+    if(!alive(thirdObject)){thirdObject=nullptr;return false;}
+    auto type=api.type_get_object(api.class_get_type(cameraClass));
+    void* aa[]={type};thirdCam=invoke(add,thirdObject,aa);
+    if(!alive(thirdCam)){destroyThird();return false;}
+    void* copy[]={original};invoke(method(cameraClass,"CopyFrom",1),thirdCam,copy);
+    // Keep the original MainCamera tag and transform for gameplay and XR tracking.
+    // Render through an untagged presentation-only camera, with no AudioListener.
+    baseCam=original;baseMask=get<int>(original,"get_cullingMask");maskSaved=true;
+    set(thirdCam,"set_depth",get<float>(original,"get_depth")+1.f);
+    set(thirdCam,"set_nearClipPlane",.035f);
+    set(thirdCam,"set_enabled",true);
+    LOG("Third-person presentation camera created");
+    return true;
+}
+static bool blocked(Vec3 from,Vec3 dir,float distance){
+    // Match the original spectator's solid layer exclusions and ignore triggers.
+    float radius=.12f;int mask=~0x1704,ignore=1;
+    void* a[]={&from,&radius,&dir,&distance,&mask,&ignore};
+    return unbox<bool>(invoke(cameraCast,nullptr,a));
+}
+static Vec3 safeOffset(Vec3 origin,Vec3 offset){
+    float dist=length(offset);
+    if(dist<.001f)return {};
+    Vec3 dir=offset*(1.f/dist);
+    if(!blocked(origin,dir,dist))return offset;
+    float lo=0,hi=dist;
+    for(int i=0;i<8;i++){
+        float mid=(lo+hi)*.5f;
+        if(blocked(origin,dir,mid))hi=mid;else lo=mid;
+    }
+    return dir*std::max(0.f,lo-.08f);
+}
+static void renderView(void* head,float dt,bool advance){
+    if(!active||!head)return;
+    loadView();
+    // Never take ownership of the original death/free camera.
+    void* kill=nullptr;
+    if(killcamClass&&api.field_static_get_value){
+        auto f=api.class_get_field_from_name(killcamClass,"Local");
+        if(f)api.field_static_get_value(f,&kill);
+    }
+    if((alive(kill)&&get<bool>(kill,"get_Busy"))||
+       unbox<bool>(invoke(method(freecamClass,"get_On",0),nullptr))){destroyThird();return;}
+    auto original=invoke(method(cameraClass,"get_main",0),nullptr);
+    if(!alive(original)){destroyThird();return;}
+    if(thirdCam&&(!alive(thirdCam)||baseCam!=original))destroyThird();
+    if(!thirdWanted&&viewBlend<=0.f){if(thirdCam)destroyThird();return;}
+    if(!thirdCam&&!createThird(original))return;
+    if(advance)viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
+    if(!thirdWanted&&viewBlend<=0.f){destroyThird();return;}
+    float t=viewBlend*viewBlend*(3.f-2.f*viewBlend);
+    auto first=transform(original),out=transform(thirdCam);
+    if(!first||!out){destroyThird();return;}
+    Vec3 origin=get<Vec3>(first,"get_position");
+    Vec3 forward=get<Vec3>(head,"get_forward"),up=get<Vec3>(head,"get_up");
+    // Orbit with the existing yaw and pitch; never change the player's actual pose.
+    Vec3 offset=(forward*(-ViewDistance)+up*ViewHeight)*t;
+    Vec3 safe=safeOffset(origin,offset);
+    set(out,"set_position",origin+safe);
+    set(out,"set_rotation",get<Quat>(head,"get_rotation"));
+    // Reveal the local mirror body, hide first-person-only meshes when pulled back.
+    bool bodyVisible=length(safe)>.40f;
+    int mask=bodyVisible?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
+    set(thirdCam,"set_cullingMask",mask);
+    set(baseCam,"set_cullingMask",0);
+}
 static float mag(Vec2 v){return std::sqrt(v.x*v.x+v.y*v.y);}
 static Vec2 dead(Vec2 v,float dz=.16f){float m=mag(v);if(m<=dz||!finite(m))return{};float a=(std::min(m,1.f)-dz)/(1-dz);return{v.x*a/m,v.y*a/m};}
 static Vec2 xr(int node){
@@ -138,6 +287,7 @@ static void applyPitch(void* head){
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
+    destroyThird();viewArmed=false;
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
@@ -164,13 +314,16 @@ static void hand(void* p,bool right,Vec3 h,Vec3 f,Vec3 side,float trigger){
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    if(p!=localPlayer){destroyThird();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     Pad in=snapshot();
     // Sample L3 from the same input sources as the sticks, including XR fallback.
     void* gp=unityPad();
     if(padL3(gp)||(!in.present&&xrL3()))in.bits|=64;
+    if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))in.bits|=512;
+    if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))in.bits|=256;
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
-    if(chord&&!wasChord){manualOff=!manualOff;if(manualOff)stop(p);}
+    if(chord&&!wasChord){viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
+    if(in.bits&256)viewArmed=false;
     if(!in.present&&nativeMode)stop(p);
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
     Vec2 left=in.present?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
@@ -184,7 +337,7 @@ static void updated(void* p,const void* info){
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&64))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&64)||(in.bits&512))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -195,6 +348,13 @@ static void updated(void* p,const void* info){
     if(!active||chord){previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
     auto edge=[&](unsigned bit){return (in.bits&bit)&&!(previous&bit);};
+    // Toggle on release of a standalone View press so Menu+View never toggles perspective.
+    loadView();
+    if(edge(512)&&!(in.bits&256))viewArmed=true;
+    if(!(in.bits&512)&&(previous&512)){
+        if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();LOG("View: %s",thirdWanted?"third person":"first person");}
+        viewArmed=false;
+    }
     if(edge(128)){crouch=!crouch;if(crouch)sprint=false;}
     // L3 arms sprint; releasing the stick after movement cancels it.
     // Pressing L3 while stationary then moving is supported.
@@ -224,6 +384,7 @@ static void updated(void* p,const void* info){
     hand(p,false,h,f,side,in.lt);hand(p,true,h,f,side,in.rt);
     grip(0,(in.bits&16)!=0);grip(1,(in.bits&32)!=0);
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
+    renderView(head,dt,true);
     previous=in.bits;
 }
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
@@ -231,7 +392,11 @@ static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // updates the head. Leave all hand tracking and inactive VR untouched.
 static void posed(void* p,const void* info){
     origPose(p,info);
-    if(active&&p&&field<int>(p,"node",-1)==3)applyPitch(transform(p));
+    if(active&&p&&field<int>(p,"node",-1)==3){
+        auto head=transform(p);
+        applyPitch(head);
+        if(thirdCam)renderView(head,0,false);
+    }
 }
 static bool pressed(const void* info){if(active&&nativeMode)return(snapshot().bits&2)!=0;return origPressed(info);}
 template<class T> static bool hook(void* c,const char* name,int n,T replacement,T* original){
@@ -253,7 +418,14 @@ static void install(){
         SYM(class_get_method_from_name);SYM(class_get_field_from_name);SYM(class_get_parent);SYM(object_get_class);
         SYM(runtime_invoke);SYM(object_unbox);SYM(field_get_value);SYM(field_set_value);SYM(thread_attach);SYM(thread_detach);
 #undef SYM
-        api.string_new=reinterpret_cast<decltype(api.string_new)>(dlsym(lib,"il2cpp_string_new"));
+#define OPTIONAL(n,s) api.n=reinterpret_cast<decltype(api.n)>(dlsym(lib,"il2cpp_" s));
+        OPTIONAL(string_new,"string_new");OPTIONAL(object_new,"object_new");
+        OPTIONAL(field_static_get_value,"field_static_get_value");
+        OPTIONAL(class_get_type,"class_get_type");OPTIONAL(type_get_object,"type_get_object");
+        OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");
+        OPTIONAL(method_get_param_count,"method_get_param_count");OPTIONAL(method_get_param,"method_get_param");
+        OPTIONAL(type_get_name,"type_get_name");OPTIONAL(free_mem,"free");
+#undef OPTIONAL
         auto domain=api.domain_get();if(!domain){dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         auto thread=api.thread_attach(domain);
         playerClass=klass("GorillaLocomotion","Player");sticksClass=klass("","GillaSticks");
@@ -263,6 +435,15 @@ static void install(){
         gamepadClass=klass("UnityEngine.InputSystem","Gamepad");
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
         xrDevicesClass=klass("UnityEngine.XR","InputDevices");
+        cameraClass=klass("UnityEngine","Camera");
+        gameObjectClass=klass("UnityEngine","GameObject");
+        objectClass=klass("UnityEngine","Object");
+        physicsClass=klass("UnityEngine","Physics");
+        prefsClass=klass("UnityEngine","PlayerPrefs");
+        freecamClass=klass("","GillaFreecam");
+        killcamClass=klass("","KillCam");
+        cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
+        if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         bool ok=hook(playerClass,"Update",0,updated,&origUpdate);
         if(ok){
