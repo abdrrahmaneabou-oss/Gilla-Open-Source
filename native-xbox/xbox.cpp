@@ -217,10 +217,12 @@ using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
 static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
 static Frame origKillFreeze=nullptr,origKillLate=nullptr,origKillFixed=nullptr;
-static bool fixedMotionHooked=false;
+static std::atomic<bool> fixedMotionHooked{false};
 static Vec3 fixedWish{};
 static bool fixedWishReady=false;
+static void* fixedWishBody=nullptr;
 static MonoClock::time_point fixedWishAt{};
+static void invalidateFixedWish(){fixedWishReady=false;fixedWish={};fixedWishBody=nullptr;fixedWishAt={};}
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -856,7 +858,7 @@ static void extendFloorSupport(void* p,void* cap,void* head){
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!baseCam&&!closedHands)return;
-    fixedWishReady=false;fixedWish={};
+    invalidateFixedWish();
     resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;clearPendingJump();
     // Restore geometry before reinitializing the original locomotion.
     restoreFloorSupport();
@@ -1348,7 +1350,7 @@ static void updated(void* p,const void* info){
             if(menuEdges&1)result(1,"MENU confirm requested");
             if(menuEdges&2)result(2,"MENU cancel requested");
             for(unsigned bit:{UpBit,DownBit,LeftBit,RightBit})if(menuEdges&bit)result(bit,"MENU navigation requested");
-            if(menuEdges&3){jumpBuffer=0;fixedWishReady=false;previous=in.bits;return;}
+            if(menuEdges&3){jumpBuffer=0;clearPendingJump();invalidateFixedWish();previous=in.bits;return;}
         }
     }
     bool disabled=field<bool>(p,"disableMovement");
@@ -1360,10 +1362,22 @@ static void updated(void* p,const void* info){
     }
     if(active&&cap!=savedCollider){stop(p,false,false);previous=in.bits;origUpdate(p,info);return;}
     if(!active&&!manualOff&&!chord&&MonoClock::now()>=activateAfter&&(in.present||bridgeTime>.35f||(in.bits&(64|32))||(actionEdges&(1|2|16|32|64)))){
-        if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){fixedWishReady=false;previous=in.bits;origUpdate(p,info);return;}
-        origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
-        savedCollider=cap;colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
-        pitch=get<Vec3>(head,"get_localEulerAngles").x;if(pitch>180)pitch-=360;
+        if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){invalidateFixedWish();previous=in.bits;origUpdate(p,info);return;}
+        // Read and verify the original collider state before taking control.
+        // Failed managed calls must not be mistaken for valid false values.
+        auto enabled=call(cap,"get_enabled"),trigger=call(cap,"get_isTrigger"),angles=call(head,"get_localEulerAngles");
+        if(!enabled||!trigger||!angles||!finite(unbox<Vec3>(angles).x)){
+            invalidateFixedWish();activateAfter=MonoClock::now()+std::chrono::milliseconds(250);previous=in.bits;origUpdate(p,info);return;
+        }
+        origEnabled=unbox<bool>(enabled);origTrigger=unbox<bool>(trigger);
+        if(!checkedSet(cap,"set_enabled",true)||!checkedSet(cap,"set_isTrigger",false)||
+           !get<bool>(cap,"get_enabled",false)||get<bool>(cap,"get_isTrigger",true)){
+            checkedSet(cap,"set_isTrigger",origTrigger);checkedSet(cap,"set_enabled",origEnabled);
+            invalidateFixedWish();activateAfter=MonoClock::now()+std::chrono::milliseconds(250);previous=in.bits;
+            LOG("INPUT activation deferred: collider state not verified");origUpdate(p,info);return;
+        }
+        savedCollider=cap;colliderSaved=true;
+        pitch=unbox<Vec3>(angles).x;if(pitch>180)pitch-=360;
         active=true;nativeMode=in.present;sprint=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
     }
@@ -1449,7 +1463,7 @@ static void updated(void* p,const void* info){
     auto failedVelocity=[&](){
         // FixedUpdate must not continue applying the previous frame's wish
         // after a failed read/write in the current frame.
-        fixedWishReady=false;fixedWish={};
+        invalidateFixedWish();
         if(++velocityFailures==1)LOG("INPUT velocity access failed; will retry");
         if(velocityFailures>=3){LOG("INPUT velocity API failed three frames; restoring original control");stop(p,false,true);activateAfter=MonoClock::now()+std::chrono::milliseconds(250);velocityFailures=0;origUpdate(p,info);}
         previous=in.bits;
@@ -1485,7 +1499,7 @@ static void updated(void* p,const void* info){
     if(dt>0&&mag(left)>.45f&&length(Vec3{v.x,0,v.z})<.10f){
         blockedFor+=dt;if(blockedFor>=.75f){LOG("MOTION held but slow: left %.2f %.2f LT %.2f aim=%d menu=%d axes=%X velocity %.2f %.2f",left.x,left.y,in.lt,leftAim,suppressActions,in.axes,v.x,v.z);blockedFor=0;}
     }else blockedFor=0;
-    fixedWish=wish;fixedWishReady=!jumped;fixedWishAt=MonoClock::now();
+    fixedWish=wish;fixedWishReady=!jumped;fixedWishBody=body;fixedWishAt=MonoClock::now();
     // Use the actual physics tick for horizontal movement, as DesktopTestRig
     // does. Retain the old Update fallback if the fixed hook cannot install.
     if(!fixedMotionHooked&&!jumped){
@@ -1497,7 +1511,7 @@ static void updated(void* p,const void* info){
     if(nowSpeed-speedLog>=std::chrono::milliseconds(750)){
         auto pos=get<Vec3>(body,"get_position");float elapsed=std::chrono::duration<float>(nowSpeed-speedLog).count();
         float moved=speedPosValid?length(Vec3{pos.x-speedPos.x,0,pos.z-speedPos.z})/elapsed:0;
-        if(mag(left)>.15f)LOG("WALK_MEASURE input=%.3f target=%.3f bodySpeed=%.3f travel=%.3f sprint=%d aim=%d fixed=%d damping=%.3f",mag(left),length(wish),length(Vec3{v.x,0,v.z}),moved,sprint,leftAim,fixedMotionHooked,get<float>(body,"get_linearDamping",-1));
+        if(mag(left)>.15f)LOG("WALK_MEASURE input=%.3f target=%.3f bodySpeed=%.3f travel=%.3f sprint=%d aim=%d fixed=%d damping=%.3f",mag(left),length(wish),length(Vec3{v.x,0,v.z}),moved,sprint,leftAim,fixedMotionHooked.load(),get<float>(body,"get_linearDamping",-1));
         speedPos=pos;speedPosValid=true;speedLog=nowSpeed;
     }
     if(suppressActions||menuMode)jumpBuffer=0;
@@ -1523,7 +1537,7 @@ static void updated(void* p,const void* info){
             if(jumpBuffer<=0){result(2,"JUMP refused / support or body state");LOG("JUMP refused: sphere=%d ray=%d sweep=%d vy=%.3f gravity=%d constraints=%d",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y,gravityOn,constraints);}
         }
     }
-    if(jumped)fixedWishReady=false;
+    if(jumped)invalidateFixedWish();
     if(!fixedMotionHooked||jumped){
         if(!writeVelocity(body,v)){failedVelocity();return;}
     }
@@ -1581,13 +1595,13 @@ static void killFixed(void* k,const void* info){
        field<float>(k,"flying")>0||!alive(localPlayer)||!get<bool>(localPlayer,"get_isActiveAndEnabled")||
        field<bool>(localPlayer,"disableMovement"))return;
     auto body=field<void*>(localPlayer,"playerRigidBody");
-    if(!alive(body)||get<bool>(body,"get_isKinematic",true))return;
-    Vec3 v;if(!readVelocity(body,v))return;
+    if(body!=fixedWishBody||!alive(body)||get<bool>(body,"get_isKinematic",true)){invalidateFixedWish();return;}
+    Vec3 v;if(!readVelocity(body,v)){invalidateFixedWish();return;}
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_fixedDeltaTime",0),nullptr),.02f),0,.05f);
     Vec3 delta{fixedWish.x-v.x,0,fixedWish.z-v.z};
     float n=length(delta),maxStep=60.f*dt;
     if(n>maxStep&&n>.0001f)delta=delta*(maxStep/n);
-    if(length(delta)>.001f){v.x+=delta.x;v.z+=delta.z;writeVelocity(body,v);}
+    if(length(delta)>.001f){v.x+=delta.x;v.z+=delta.z;if(!writeVelocity(body,v))invalidateFixedWish();}
 }
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // TrackedPose also runs onBeforeRender. Do not let XR tracking overwrite
@@ -1766,7 +1780,7 @@ static void install(){
         auto rigidbodyClass=klass("UnityEngine","Rigidbody");
         sweepMethod=exact(rigidbodyClass,"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
         jumpForce=exact(rigidbodyClass,"AddForce",{"UnityEngine.Vector3","UnityEngine.ForceMode"});
-        if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Climb unavailable: exact physics API missing");
+        if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Jump support: one or more exact physics APIs missing");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast&&!menuRay)LOG("Third person unavailable: no camera clearance API");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
