@@ -1,3 +1,2 @@
-Build CONTROL 07 STABLE with simultaneous-input audit
-Controller source: 40b756a25dc11b017da1a0811725a4d94ec30cb5
-Delta base run: 46175202628
+Build CONTROL 08 RELIABILITY — input ownership and recovery audit
+Delta base run: 46179167815

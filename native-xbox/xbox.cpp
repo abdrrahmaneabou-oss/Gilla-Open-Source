@@ -35,6 +35,7 @@ static bool nativeLeftAim=false,nativeRightAim=false;
 static unsigned pendingReleased=0;
 static unsigned pendingGripSelection=0;
 static unsigned pendingMenuEdges=0;
+static unsigned inputResetSerial=0;
 static JavaVM* vm=nullptr;
 static jclass bridgeClass=nullptr;
 static jmethodID hudMethod=nullptr,inputHudMethod=nullptr;
@@ -43,7 +44,7 @@ static float menuScanClock=0;
 static int chosenId=0;
 
 static std::mutex lock;
-static Pad readFrame(unsigned& edges,unsigned& released,unsigned& selected){std::lock_guard<std::mutex> g(lock);edges=pendingMenuEdges;released=pendingReleased;selected=pendingGripSelection;pendingMenuEdges=pendingReleased=pendingGripSelection=0;return input;}
+static Pad readFrame(unsigned& edges,unsigned& released,unsigned& selected,unsigned& reset){std::lock_guard<std::mutex> g(lock);edges=pendingMenuEdges;released=pendingReleased;selected=pendingGripSelection;reset=inputResetSerial;pendingMenuEdges=pendingReleased=pendingGripSelection=0;return input;}
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
@@ -62,7 +63,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
     input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known)};
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
-    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;nativeLeftAim=nativeRightAim=false;
+    std::lock_guard<std::mutex> g(lock);++inputResetSerial;input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;nativeLeftAim=nativeRightAim=false;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
@@ -153,6 +154,9 @@ static bool viewMoved=false,viewMatrix=false,viewStereo=false;
 static Vec3 viewBaseLocal{},viewLastLocal{},viewSafe{};
 static float viewBlend=0;
 static const char* viewState="FIRST PERSON";
+using MonoClock=std::chrono::steady_clock;
+static MonoClock::time_point viewRetryAt{};
+static void deferViewRetry(){viewRetryAt=MonoClock::now()+std::chrono::seconds(2);}
 static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=.45f;
 static constexpr int MirrorOnlyLayer=1<<10, FirstPersonLayer=1<<9;
 static void* cameraCast=nullptr;
@@ -197,6 +201,8 @@ static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
 static bool active=false,nativeMode=false,manualOff=false,sprint=false,crouch=false;
 static bool origTrigger=false,origEnabled=false,colliderSaved=false;
+static void* savedCollider=nullptr;
+static MonoClock::time_point activateAfter{};
 static unsigned closedHands=0;
 static void* dynamiteClass=nullptr;
 struct CrouchState {
@@ -316,13 +322,13 @@ static void loadView(){
     prefsLoaded=true;
     // Use a new preference key; never boot into the failed legacy camera mode.
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView06");
+    auto key=api.string_new("GillaXboxView08");
     int def=0;void* a[]={key,&def};
     thirdWanted=unbox<int>(invoke(method(prefsClass,"GetInt",2),nullptr,a))!=0;
 }
 static void saveView(){
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView06");
+    auto key=api.string_new("GillaXboxView08");
     int value=thirdWanted?1:0;void* a[]={key,&value};
     invoke(method(prefsClass,"SetInt",2),nullptr,a);
     // Unity flushes PlayerPrefs on normal app lifecycle; no synchronous
@@ -431,9 +437,10 @@ static bool matrixCamera(void* camera,Vec3 offset){
     return true;
 }
 static void renderView(void* head,float dt,bool advance){
-    if(!active||!alive(head))return;
+    if(!active)return;
     loadView();
     if(!thirdWanted&&viewBlend<=0.f){if(baseCam)destroyThird();viewStatus("FIRST PERSON");return;}
+    if(MonoClock::now()<viewRetryAt||!alive(head))return;
     // Retain the game's ownership of death/freecam and never touch their cameras.
     void* kill=nullptr;
     if(killcamClass&&api.field_static_get_value){
@@ -446,15 +453,15 @@ static void renderView(void* head,float dt,bool advance){
     }
     auto original=invoke(method(cameraClass,"get_main",0),nullptr);
     if(!alive(original)||!get<bool>(original,"get_enabled")){
-        if(baseCam)destroyThird();viewStatus("WAITING / MAIN CAMERA");return;
+        if(baseCam)destroyThird();deferViewRetry();viewStatus("WAITING / MAIN CAMERA");return;
     }
     if(baseCam&&baseCam!=original)destroyThird();
     if(!baseCam){
         baseCam=original;baseMask=get<int>(original,"get_cullingMask",-1);maskSaved=true;
     }
-    if(!cameraCast&&!menuRay){destroyThird();viewStatus("UNAVAILABLE / COLLISION API");return;}
+    if(!cameraCast&&!menuRay){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / COLLISION API");return;}
     auto tr=transform(original);
-    if(!alive(tr)){destroyThird();viewStatus("UNAVAILABLE / CAMERA TRANSFORM");return;}
+    if(!alive(tr)){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / CAMERA TRANSFORM");return;}
     if(advance){
         viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
         if(!thirdWanted&&viewBlend<=0.f){destroyThird();viewStatus("FIRST PERSON");return;}
@@ -483,7 +490,7 @@ static void renderView(void* head,float dt,bool advance){
         ok=matrixCamera(original,viewSafe);
         if(ok)viewStatus(viewStereo?"THIRD PERSON / XR EYE MATRICES":"THIRD PERSON / VIEW MATRIX");
     }
-    if(!ok){destroyThird();viewStatus("UNAVAILABLE / CAMERA WRITE FAILED");return;}
+    if(!ok){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / CAMERA WRITE FAILED");return;}
     // Local avatar body is on MirrorOnly; first-person meshes are on
     // FirstPerson (confirmed in original TagManager). Preserve all other layers.
     int mask=length(viewSafe)>.40f?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
@@ -668,13 +675,31 @@ static void applyPitch(void* head){
     set(head,"set_localEulerAngles",e);
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
-static void stop(void* p){
+static bool validVelocity(Vec3 v){return finite(v.x)&&finite(v.y)&&finite(v.z);}
+static bool readVelocity(void* body,Vec3& out){
+    auto value=call(body,"get_linearVelocity");if(!value)return false;
+    out=unbox<Vec3>(value);return validVelocity(out);
+}
+static bool writeVelocity(void* body,Vec3 v){
+    if(!body||!validVelocity(v))return false;
+    auto m=method(api.object_get_class(body),"set_linearVelocity",1);if(!m)return false;
+    void* a[]={&v};void* ex=nullptr;api.runtime_invoke(m,body,a,&ex);
+    return ex==nullptr;
+}
+static void stop(void* p,bool neutralize=true,bool reinitialize=true){
+    // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
+    if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
     endClimb();restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;
-    if(!active)return;
-    auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
-    if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
-    if(cap&&colliderSaved){set(cap,"set_isTrigger",origTrigger);set(cap,"set_enabled",origEnabled);}
-    call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=false;LOG("Original locomotion restored");
+    if(active&&alive(p)){
+        auto body=field<void*>(p,"playerRigidBody");
+        if(neutralize&&body&&!get<bool>(body,"get_isKinematic",true)){Vec3 v;if(readVelocity(body,v)){v.x=v.z=0;writeVelocity(body,v);}}
+        // Do not allocate a new original velocity history while the rig is
+        // disabled, being destroyed, or missing its components.
+        if(reinitialize&&body&&field<void*>(p,"headCollider")&&field<void*>(p,"leftHandFollower")&&field<void*>(p,"rightHandFollower"))call(p,"InitializeValues");
+    }
+    // Restore only the collider that we actually changed.
+    if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
+    savedCollider=nullptr;active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=crouch=false;LOG("Original locomotion restored");
 }
 struct Bounds3 {Vec3 center,extents;};
 static bool colliderBounds(void* collider,Bounds3& out){
@@ -1158,9 +1183,25 @@ static void updated(void* p,const void* info){
     } perfEnd{frameStart,prevFrameEnd};
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;jumpBuffer=0;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
-    unsigned gripSelection=0,menuEdges=0,released=0;
-    Pad in=readFrame(menuEdges,released,gripSelection);
+    // The original Player is a singleton; a transient duplicate must not
+    // steal input ownership or reset the active rig.
+    auto instance=invoke(method(playerClass,"get_Instance",0),nullptr);
+    if(instance&&instance!=p){origUpdate(p,info);return;}
+    if(p!=localPlayer){
+        stop(localPlayer,false,false);closeMenu();resetHands();viewArmed=false;jumpBuffer=0;
+        localPlayer=p;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;
+        activateAfter=MonoClock::time_point{};
+    }
+    unsigned gripSelection=0,menuEdges=0,released=0,reset=0;
+    Pad in=readFrame(menuEdges,released,gripSelection,reset);
+    static unsigned seenReset=0;
+    if(reset!=seenReset){
+        seenReset=reset;stop(p,true,true);closeMenu();previous=0;bridgeTime=0;
+        activateAfter=MonoClock::now()+std::chrono::milliseconds(250);
+        LOG("INPUT reset generation %u; fresh native sample=%d",reset,in.present);
+        if(!in.present){origUpdate(p,info);return;}
+        activateAfter=MonoClock::time_point{};
+    }
     const unsigned queuedNative=menuEdges;
     unsigned nativeBits=in.bits,unityBits=0,xrBits=0;
     // Native bridge first; skip Joystick sampling when Gamepad is authoritative.
@@ -1218,10 +1259,16 @@ static void updated(void* p,const void* info){
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
     if(chord&&!wasChord){closeMenu();viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
     if(in.bits&256)viewArmed=false;
-    if(!in.present&&nativeMode)stop(p);
+    if(!in.present&&nativeMode){stop(p);closeMenu();previous=0;activateAfter=MonoClock::now()+std::chrono::milliseconds(250);origUpdate(p,info);return;}
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
-    Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),gp?padStick(gp,"get_leftStick"):joy.left);
-    Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),gp?padStick(gp,"get_rightStick"):joy.right);
+    // In native mode an available Unity Gamepad supplies missing axes;
+    // unrelated XR tracking must not compete with a physical stick.
+    auto fallbackStick=[&](int node,const char* name,Vec2 joystick){
+        if(gp){auto v=padStick(gp,name);return in.present?v:strongest(xr(node),v);}
+        return strongest(xr(node),joystick);
+    };
+    Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:fallbackStick(4,"get_leftStick",joy.left);
+    Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:fallbackStick(5,"get_rightStick",joy.right);
     // The scope guard reports after the action branches (including early
     // exits). Only an actual state readback is described as confirmed.
     struct DebugState {
@@ -1288,7 +1335,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 07 STABLE native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 08 RELIABILITY native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1318,14 +1365,18 @@ static void updated(void* p,const void* info){
             if(menuEdges&3){jumpBuffer=0;previous=in.bits;return;}
         }
     }
-    if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
+    bool disabled=field<bool>(p,"disableMovement");
+    bool ready=body&&cap&&head&&!get<bool>(body,"get_isKinematic",true);
+    if(disabled||!ready){
         for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
-        stop(p);previous=in.bits;origUpdate(p,info);return;
+        if(active)LOG("INPUT suspended: disableMovement=%d rigReady=%d",disabled,ready);
+        stop(p,false,false);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|8|32))||(actionEdges&(1|2|4|8|16|32|64)))){
+    if(active&&cap!=savedCollider){stop(p,false,false);previous=in.bits;origUpdate(p,info);return;}
+    if(!active&&!manualOff&&!chord&&MonoClock::now()>=activateAfter&&(in.present||bridgeTime>.35f||(in.bits&(64|8|32))||(actionEdges&(1|2|4|8|16|32|64)))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
-        colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
+        savedCollider=cap;colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
         pitch=get<Vec3>(head,"get_localEulerAngles").x;if(pitch>180)pitch-=360;
         active=true;nativeMode=in.present;sprint=crouch=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
@@ -1341,7 +1392,7 @@ static void updated(void* p,const void* info){
     loadView();
     unsigned viewEdges=actionEdges&32u;
     if(viewEdges&&!suppressActions&&!chord){
-        thirdWanted=!thirdWanted;saveView();
+        thirdWanted=!thirdWanted;viewRetryAt=MonoClock::time_point{};saveView();
         result(viewEdges,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");
         LOG("View button mask=%X target=%s",viewEdges,thirdWanted?"third person":"first person");
     }else if(viewEdges)result(viewEdges,"VIEW suppressed / MENU");
@@ -1415,7 +1466,14 @@ static void updated(void* p,const void* info){
     applyPitch(head);
     Vec3 f=get<Vec3>(head,"get_forward");f.y=0;float len=std::sqrt(f.x*f.x+f.z*f.z);
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
-    auto v=get<Vec3>(body,"get_linearVelocity");
+    Vec3 v{};
+    static unsigned velocityFailures=0;
+    auto failedVelocity=[&](){
+        if(++velocityFailures==1)LOG("INPUT velocity access failed; will retry");
+        if(velocityFailures>=3){LOG("INPUT velocity API failed three frames; restoring original control");stop(p,false,true);activateAfter=MonoClock::now()+std::chrono::milliseconds(250);velocityFailures=0;origUpdate(p,info);}
+        previous=in.bits;
+    };
+    if(!readVelocity(body,v)){failedVelocity();return;}
     bool jumped=false;
     if(climb.on&&(motionEdges&2)){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
@@ -1426,15 +1484,21 @@ static void updated(void* p,const void* info){
         if(!climb.mantle)climb.timeout+=dt;
         Vec3 climbingVelocity{};
         if(climbVelocity(p,body,cap,head,walking,dt,climbingVelocity)){
-            set(body,"set_linearVelocity",climbingVelocity);
+            if(!writeVelocity(body,climbingVelocity)){failedVelocity();return;}velocityFailures=0;
             {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
             put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
             renderView(head,dt,true);previous=in.bits;return;
         }
-        v=get<Vec3>(body,"get_linearVelocity");
+        if(!readVelocity(body,v)){failedVelocity();return;}
     }
     float speed=crouch?2.2f:sprint?7.5f:4.5f;
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
+    // Distinguish a suppressed stick from a physics obstruction without
+    // overriding collision, scripted immobilization or server gameplay.
+    static float blockedFor=0;
+    if(dt>0&&mag(left)>.45f&&length(Vec3{v.x,0,v.z})<.10f){
+        blockedFor+=dt;if(blockedFor>=.75f){LOG("MOTION held but slow: left %.2f %.2f LT %.2f aim=%d menu=%d axes=%X velocity %.2f %.2f",left.x,left.y,in.lt,leftAim,suppressActions,in.axes,v.x,v.z);blockedFor=0;}
+    }else blockedFor=0;
     float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
     if(suppressActions||menuMode||climb.on)jumpBuffer=0;
@@ -1454,7 +1518,7 @@ static void updated(void* p,const void* info){
             if(jumpBuffer<=0){result(2,"JUMP refused / support not verified");LOG("JUMP no support; sphere=%d ray=%d sweep=%d vy=%.3f",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y);}
         }
     }
-    set(body,"set_linearVelocity",v);
+    if(!writeVelocity(body,v)){failedVelocity();return;}velocityFailures=0;
     if(jumped)LOG("JUMP velocity readback %.3f",get<Vec3>(body,"get_linearVelocity").y);
     {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
     // The latched grips were applied before locomotion, including climbing frames.
@@ -1591,5 +1655,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 07 STABLE native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 08 RELIABILITY native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }

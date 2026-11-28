@@ -20,12 +20,13 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static final String BUILD="XBOX CONTROL 07 STABLE";
+    private static final String BUILD="XBOX CONTROL 08 RELIABILITY";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
     private static final SparseIntArray knownKeys=new SparseIntArray();
     private static final int[] axisDevices={-1,-1,-1,-1};
+    private static final SparseIntArray analogSeen=new SparseIntArray();
     private static volatile int keyCount=0,motionCount=0;
     private static final int L2=32768,R2=65536;
     private static volatile String lastKey="none",lastRawName="none";
@@ -77,13 +78,16 @@ public final class PadBridge {
         }
     }
     public static synchronized void clear() {
-        keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();java.util.Arrays.fill(axisDevices,-1);
+        keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();analogSeen.clear();java.util.Arrays.fill(axisDevices,-1);
         sentValid=false;if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
     }
     private static synchronized void removeDevice(int id) {
-        keyStates.delete(id); hats.delete(id); motionStates.remove(id);knownKeys.delete(id);
+        keyStates.delete(id); hats.delete(id); motionStates.remove(id);knownKeys.delete(id);analogSeen.delete(id);
         if(keyStates.size()==0&&motionStates.size()==0){clear();return;}
-        for(int i=0;i<4;i++)if(axisDevices[i]==id){axisDevices[i]=-1;for(int k=0;k<motionStates.size();k++)if((((int)motionStates.valueAt(k)[6])&(1<<i))!=0){axisDevices[i]=motionStates.keyAt(k);break;}}
+        // Never resurrect a disconnected device's replacement from an old sample.
+        // The next live event acquires the channel.
+        for(int i=0;i<4;i++)if(axisDevices[i]==id)axisDevices[i]=-1;
+        sentValid=false;
         publishButtons();
     }
     private static int combined(SparseIntArray values){
@@ -98,13 +102,33 @@ public final class PadBridge {
         int b=combined(keyStates),knownBits=combined(knownKeys);
         int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null||(knownBits&L2)!=0?4:0)|(rt!=null||(knownBits&R2)!=0?8:0);
         float x=l==null?0:l[0],y=l==null?0:l[1],rx=r==null?0:r[2],ry=r==null?0:r[3];
-        float left=Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),right=Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0);
+        // Once a trigger has delivered real analog motion, its analog release
+        // takes priority over a potentially missing digital key-up event.
+        float left=triggerValue(lt==null?0:lt[4],lt!=null&&(analogSeen.get(axisDevices[2])&4)!=0,(b&L2)!=0);
+        float right=triggerValue(rt==null?0:rt[5],rt!=null&&(analogSeen.get(axisDevices[3])&8)!=0,(b&R2)!=0);
         int bits=b|combined(hats);
         if(sentValid&&sentFlags==flags&&sentButtons==bits&&sentKnown==knownBits&&sentSequence==keyCount&&sentRaw==rawBit&&
            sentAxes[0]==x&&sentAxes[1]==y&&sentAxes[2]==rx&&sentAxes[3]==ry&&sentAxes[4]==left&&sentAxes[5]==right)return;
         nativeState(x,y,rx,ry,left,right,flags,bits,knownBits,keyCount,rawBit);
         sentValid=true;sentFlags=flags;sentButtons=bits;sentKnown=knownBits;sentSequence=keyCount;sentRaw=rawBit;
         sentAxes[0]=x;sentAxes[1]=y;sentAxes[2]=rx;sentAxes[3]=ry;sentAxes[4]=left;sentAxes[5]=right;
+    }
+    // Pure helpers covered by the host-side regression test.
+    static float triggerValue(float analog,boolean authoritative,boolean digital){
+        return authoritative?analog:Math.max(analog,digital?1f:0f);
+    }
+    static int chooseAxisOwner(int owner,int candidate,boolean valid,float oldLevel,float newLevel){
+        if(!valid)return owner==candidate?-1:owner;
+        if(owner<0||owner==candidate)return candidate;
+        // A neutral event from another/virtual device must never zero a held stick.
+        // Keep an active owner until its own release or explicit removal.
+        return oldLevel<=.12f&&newLevel>.16f?candidate:owner;
+    }
+    private static float level(float[] sample,int channel){
+        if(sample==null)return 0;
+        if(channel==0)return Math.max(Math.abs(sample[0]),Math.abs(sample[1]));
+        if(channel==1)return Math.max(Math.abs(sample[2]),Math.abs(sample[3]));
+        return sample[channel+2];
     }
     private static boolean pad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD ||
@@ -117,14 +141,14 @@ public final class PadBridge {
         if(range==null)range=d.getMotionRange(a);
         if(range==null)return 0;
         float v=e.getAxisValue(a);
-        return Math.abs(v)<=range.getFlat()?0:v;
+        return Float.isNaN(v)||Float.isInfinite(v)||Math.abs(v)<=range.getFlat()?0:Math.max(-1,Math.min(1,v));
     }
     private static float trigger(MotionEvent e,int a){
         InputDevice d=e.getDevice();if(d==null)return 0;
         InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());if(range==null)range=d.getMotionRange(a);
         if(range==null||range.getMax()<=range.getMin())return 0;
         float raw=e.getAxisValue(a),value=(raw-range.getMin())/(range.getMax()-range.getMin());
-        return Math.max(0,Math.min(1,value));
+        return Float.isNaN(value)||Float.isInfinite(value)?0:Math.max(0,Math.min(1,value));
     }
     private static boolean has(MotionEvent e,int a) {
         InputDevice d=e.getDevice(); return d!=null && d.getMotionRange(a)!=null;
@@ -137,7 +161,6 @@ public final class PadBridge {
         int flags=(has(e,MotionEvent.AXIS_X)&&has(e,MotionEvent.AXIS_Y)?1:0)|(has(e,rx)&&has(e,ry)?2:0)
             |(has(e,MotionEvent.AXIS_LTRIGGER)||has(e,MotionEvent.AXIS_BRAKE)?4:0)
             |(has(e,MotionEvent.AXIS_RTRIGGER)||has(e,MotionEvent.AXIS_GAS)?8:0);
-        for(int i=0;i<4;i++)if((flags&(1<<i))!=0)axisDevices[i]=motionDevice;
         // Reuse the device's existing sample instead of allocating a new array
         // for every high-frequency stick/trigger event.
         float[] sample=motionStates.get(motionDevice);
@@ -146,6 +169,10 @@ public final class PadBridge {
         sample[2]=axis(e,rx);sample[3]=-axis(e,ry);
         sample[4]=Math.max(trigger(e,MotionEvent.AXIS_LTRIGGER),trigger(e,MotionEvent.AXIS_BRAKE));
         sample[5]=Math.max(trigger(e,MotionEvent.AXIS_RTRIGGER),trigger(e,MotionEvent.AXIS_GAS));sample[6]=flags;
+        int seen=analogSeen.get(motionDevice);if(sample[4]>.16f)seen|=4;if(sample[5]>.16f)seen|=8;analogSeen.put(motionDevice,seen);
+        for(int i=0;i<4;i++){
+            int owner=axisDevices[i];axisDevices[i]=chooseAxisOwner(owner,motionDevice,(flags&(1<<i))!=0,level(motionStates.get(owner),i),level(sample,i));
+        }
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
         if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
@@ -196,8 +223,8 @@ public final class PadBridge {
         }
         if(fresh){rawBit=bit;lastRawName=buttonName(bit);}
         int id=e.getDeviceId(),buttons=keyStates.get(id,0);
-        if(e.getAction()==KeyEvent.ACTION_DOWN)buttons|=bit;
-        else if(e.getAction()==KeyEvent.ACTION_UP)buttons&=~bit;
+        if(e.getAction()==KeyEvent.ACTION_DOWN&&!e.isCanceled())buttons|=bit;
+        else if(e.getAction()==KeyEvent.ACTION_UP||e.isCanceled())buttons&=~bit;
         else return false;
         knownKeys.put(id,knownKeys.get(id)|bit);keyStates.put(id,buttons);publishButtons();
         // No invisible diagnostic panel refresh.
