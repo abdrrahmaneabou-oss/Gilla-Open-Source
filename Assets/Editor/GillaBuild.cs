@@ -9,7 +9,7 @@ using UnityEngine;
 
 public static class GillaBuild
 {
-    public const string Output = "D:/GillaUnity/Build/GillaRedux.apk";
+    public static readonly string Output = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Build", "GillaRedux-Xbox.apk"));
 
     [MenuItem("Gilla/Build Quest APK")]
     public static void Apk()
@@ -23,8 +23,8 @@ public static class GillaBuild
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
         PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel29;
-        PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.gillaredux.stripes");
-        PlayerSettings.productName = "Gilla Redux";
+        PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.gillaredux.stripes.xbox");
+        PlayerSettings.productName = "Gilla Redux Xbox";
         EditorUserBuildSettings.buildAppBundle = false;
         GillaXRSetup.Android();
         GillaLightmapSetup.Apply();
@@ -48,10 +48,11 @@ public static class GillaBuild
                 foreach (var m in step.messages)
                     if (m.type == LogType.Error || m.type == LogType.Exception)
                         Debug.LogError("[GillaBuild] " + step.name + ": " + m.content);
+            throw new BuildFailedException("Xbox Android build failed; see Unity log.");
         }
         else
         {
-            EditorUtility.RevealInFinder(Output);
+            if (!Application.isBatchMode) EditorUtility.RevealInFinder(Output);
         }
     }
 }
