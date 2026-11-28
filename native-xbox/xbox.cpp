@@ -12,6 +12,7 @@
 #include <string>
 #include <cstdint>
 #include <initializer_list>
+#include <vector>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
@@ -19,7 +20,17 @@ struct Vec3 { float x=0,y=0,z=0; Vec3 operator+(Vec3 b)const{return{x+b.x,y+b.y,
 struct Quat { float x=0,y=0,z=0,w=1; };
 struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0; bool present=false; };
 static Pad input;
+static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
+static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
+static unsigned pendingMenuEdges=0;
+static JavaVM* vm=nullptr;
+static jclass bridgeClass=nullptr;
+static jmethodID hudMethod=nullptr;
+static bool menuMode=false;
+static int chosenId=0;
+
 static std::mutex lock;
+static unsigned takeMenuEdges(){std::lock_guard<std::mutex> g(lock);auto e=pendingMenuEdges;pendingMenuEdges=0;return e;}
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
@@ -27,11 +38,28 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotio
     std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits){
-    std::lock_guard<std::mutex> g(lock);input.bits=bits;input.present=true;
+    std::lock_guard<std::mutex> g(lock);pendingMenuEdges|=(unsigned(bits)&~input.bits)&MenuBits;input.bits=bits;input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
-    std::lock_guard<std::mutex> g(lock);input=Pad{};
+    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;
 }
+
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
+    if(!bridgeClass)bridgeClass=(jclass)env->NewGlobalRef(cls);
+    if(bridgeClass)hudMethod=env->GetStaticMethodID(bridgeClass,"menuHud","(ZFFFF)V");
+    if(env->ExceptionCheck()){env->ExceptionClear();hudMethod=nullptr;}
+}
+static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
+    if(!vm||!bridgeClass||!hudMethod)return;
+    JNIEnv* env=nullptr;bool attached=false;
+    if(vm->GetEnv((void**)&env,JNI_VERSION_1_6)==JNI_EDETACHED){
+        if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;attached=true;
+    }
+    if(env){env->CallStaticVoidMethod(bridgeClass,hudMethod,jboolean(enabled),x,y,w,h);
+        if(env->ExceptionCheck())env->ExceptionClear();}
+    if(attached)vm->DetachCurrentThread();
+}
+static void closeMenu(){if(menuMode)hud(false);menuMode=false;chosenId=0;}
 
 // Only exported IL2CPP APIs for managed lookup/invocation. No fixed game addresses.
 struct Api {
@@ -58,6 +86,9 @@ struct Api {
     const void*(*method_get_param)(const void*,uint32_t);
     char*(*type_get_name)(const void*);
     void(*free_mem)(void*);
+    uintptr_t(*array_length)(void*);
+    int32_t(*string_length)(void*);
+    const uint16_t*(*string_chars)(void*);
     void*(*thread_attach)(void*);
     void(*thread_detach)(void*);
 } api{};
@@ -87,6 +118,11 @@ static float viewBlend=0;
 static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=1.3f;
 static constexpr int MirrorOnlyLayer=1<<10, FirstPersonLayer=1<<9;
 static void* cameraCast=nullptr;
+static void* findMenuObjects=nullptr;
+static void* arrayGet=nullptr;
+static void* projectPoint=nullptr;
+static void* menuRay=nullptr;
+static std::vector<void*> menuTypes;
 static constexpr float YawRate=150.f, PitchRate=100.f, PitchLimit=85.f;
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
@@ -254,6 +290,100 @@ static void renderView(void* head,float dt,bool advance){
     set(thirdCam,"set_cullingMask",mask);
     set(baseCam,"set_cullingMask",0);
 }
+// Menu interactions use original world buttons and their existing Click handlers.
+struct MenuChoice{void* obj;int id;Vec3 pos;Vec3 screen;float range;bool back;};
+static std::string keyId(void* obj){
+    auto s=field<void*>(obj,"id");
+    if(!s||!api.string_chars||!api.string_length)return {};
+    const uint16_t* chars=api.string_chars(s);int n=api.string_length(s);
+    std::string out;
+    for(int i=0;chars&&i<n&&i<64;i++){
+        char c=chars[i]<128?char(chars[i]):'?';out+=(c>='a'&&c<='z')?char(c-32):c;
+    }
+    return out;
+}
+static bool menuVisible(Vec3 from,Vec3 point){
+    Vec3 d=point+from*(-1);float n=length(d);
+    if(n<=.12f)return true;
+    if(!menuRay)return false; // fail closed if wall checking is unavailable
+    d=d*(1.f/n);float dist=n-.12f;int mask=~0x1F04,ignore=1;
+    void* a[]={&from,&d,&dist,&mask,&ignore};
+    return !unbox<bool>(invoke(menuRay,nullptr,a));
+}
+static std::vector<MenuChoice> menuChoices(void* head){
+    std::vector<MenuChoice> out;
+    if(!findMenuObjects||!arrayGet||!projectPoint||!api.array_length||!api.class_get_type||!api.type_get_object||!head)return out;
+    auto cam=alive(thirdCam)?thirdCam:invoke(method(cameraClass,"get_main",0),nullptr);
+    if(!alive(cam))return out;
+    Vec3 origin=get<Vec3>(head,"get_position");
+    for(auto c:menuTypes){
+        auto t=api.type_get_object(api.class_get_type(c));int sort=0;
+        void* a[]={t,&sort};auto arr=invoke(findMenuObjects,nullptr,a);
+        if(!arr)continue;
+        auto count=std::min<uintptr_t>(api.array_length(arr),2048);
+        for(uintptr_t i=0;i<count;i++){
+            int index=int(i);void* aa[]={&index};auto o=invoke(arrayGet,arr,aa);
+            if(!alive(o)||!get<bool>(o,"get_isActiveAndEnabled")||!method(api.object_get_class(o),"Click",0))continue;
+            auto tr=transform(o);if(!tr)continue;
+            Vec3 pos=get<Vec3>(tr,"get_position");float range=length(pos+origin*(-1));
+            if(range>2.5f||range<.025f)continue;
+            void* pa[]={&pos};auto screen=unbox<Vec3>(invoke(projectPoint,cam,pa));
+            if(screen.z<=.02f||screen.x<0||screen.x>1||screen.y<0||screen.y>1||!menuVisible(origin,pos))continue;
+            int id=get<int>(o,"GetInstanceID");if(!id)continue;
+            std::string k=keyId(o);
+            bool back=k=="BACK"||k=="CANCEL"||k=="ESC"||k=="ESCAPE"||k=="RETURN";
+            out.push_back({o,id,pos,screen,range,back});
+        }
+    }
+    return out;
+}
+static void menuFrame(void* head,unsigned edges){
+    if(!menuMode)return;
+    auto list=menuChoices(head);int selected=-1;
+    for(int i=0;i<int(list.size());i++)if(list[i].id==chosenId){selected=i;break;}
+    if(selected<0){
+        float best=1e9f;
+        for(int i=0;i<int(list.size());i++){
+            auto p=list[i].screen;float dx=p.x-.5f,dy=p.y-.5f;
+            float score=dx*dx+dy*dy+.015f*list[i].range;
+            if(score<best){selected=i;best=score;}
+        }
+    }
+    Vec2 direction{float(bool(edges&RightBit))-float(bool(edges&LeftBit)),float(bool(edges&UpBit))-float(bool(edges&DownBit))};
+    if(selected>=0&&(direction.x||direction.y)){
+        auto p=list[selected].screen;float best=1e9f;int next=selected;
+        float norm=std::sqrt(direction.x*direction.x+direction.y*direction.y);
+        for(int i=0;i<int(list.size());i++){
+            if(i==selected)continue;
+            auto q=list[i].screen;float dx=q.x-p.x,dy=q.y-p.y;
+            float along=(dx*direction.x+dy*direction.y)/norm;
+            if(along<=.003f)continue;
+            float cross=std::abs(dx*direction.y-dy*direction.x)/norm;
+            float score=along+cross*3.f+.025f*std::abs(list[i].range-list[selected].range);
+            if(score<best){best=score;next=i;}
+        }
+        selected=next;
+    }
+    if(edges&2){
+        // Use only an explicit nearby cancel/back key; otherwise leave menu mode.
+        int back=-1;float best=.65f;
+        if(selected>=0)for(int i=0;i<int(list.size());i++)if(list[i].back){
+            float d=length(list[i].pos+list[selected].pos*(-1));
+            if(d<best){best=d;back=i;}
+        }
+        if(back>=0&&alive(list[back].obj))call(list[back].obj,"Click");
+        closeMenu();return;
+    }
+    if(selected<0){chosenId=0;hud(true);return;}
+    auto c=list[selected];chosenId=c.id;
+    // Project a small world-space frame around the original button.
+    float size=clamp(.08f/std::max(c.screen.z,.1f),.028f,.16f);
+    hud(true,c.screen.x,1.f-c.screen.y,size,size);
+    if((edges&1)&&alive(c.obj)){
+        call(c.obj,"Click");chosenId=0;
+        LOG("Menu confirm on original nearby button");
+    }
+}
 static float mag(Vec2 v){return std::sqrt(v.x*v.x+v.y*v.y);}
 static Vec2 dead(Vec2 v,float dz=.16f){float m=mag(v);if(m<=dz||!finite(m))return{};float a=(std::min(m,1.f)-dz)/(1-dz);return{v.x*a/m,v.y*a/m};}
 static Vec2 xr(int node){
@@ -314,15 +444,31 @@ static void hand(void* p,bool right,Vec3 h,Vec3 f,Vec3 side,float trigger){
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){destroyThird();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
-    Pad in=snapshot();
+    if(p!=localPlayer){closeMenu();destroyThird();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    Pad in=snapshot();unsigned menuEdges=takeMenuEdges();
     // Sample L3 from the same input sources as the sticks, including XR fallback.
     void* gp=unityPad();
     if(padL3(gp)||(!in.present&&xrL3()))in.bits|=64;
     if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))in.bits|=512;
     if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))in.bits|=256;
+    auto dpad=call(gp,"get_dpad");
+    if(get<bool>(call(dpad,"get_up"),"get_isPressed"))in.bits|=UpBit;
+    if(get<bool>(call(dpad,"get_down"),"get_isPressed"))in.bits|=DownBit;
+    if(get<bool>(call(dpad,"get_left"),"get_isPressed"))in.bits|=LeftBit;
+    if(get<bool>(call(dpad,"get_right"),"get_isPressed"))in.bits|=RightBit;
+    if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))in.bits|=1;
+    if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))in.bits|=2;
+    menuEdges|=(in.bits&~previous)&MenuBits;
+    if(!in.present&&!gp)closeMenu();
+    if(menuEdges&ShareBit){
+        if(menuMode)closeMenu();
+        else{menuMode=true;chosenId=0;hud(true);}
+        menuEdges=0; // do not activate an option on the same frame as mode change
+        LOG("Menu mode %s",menuMode?"on":"off");
+    }
+    bool suppressActions=menuMode||bool((in.bits|previous|menuEdges)&ShareBit);
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
-    if(chord&&!wasChord){viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
+    if(chord&&!wasChord){closeMenu();viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
     if(in.bits&256)viewArmed=false;
     if(!in.present&&nativeMode)stop(p);
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
@@ -334,6 +480,7 @@ static void updated(void* p,const void* info){
     }
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     auto head=transform(field<void*>(p,"headCollider"));
+    if(menuMode)menuFrame(head,menuEdges);
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
@@ -378,7 +525,7 @@ static void updated(void* p,const void* info){
     float speed=crouch?2.2f:sprint?7.5f:4.5f;
     Vec3 wish=(f*left.y+side*left.x)*speed;
     float step=clamp(dt*35.f,0,1);v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;
-    if(edge(1)&&ground(body))v.y=6.26f;
+    if(!suppressActions&&!menuMode&&edge(1)&&ground(body))v.y=6.26f;
     set(body,"set_linearVelocity",v);
     Vec3 h=get<Vec3>(head,"get_position");
     hand(p,false,h,f,side,in.lt);hand(p,true,h,f,side,in.rt);
@@ -398,7 +545,16 @@ static void posed(void* p,const void* info){
         if(thirdCam)renderView(head,0,false);
     }
 }
-static bool pressed(const void* info){if(active&&nativeMode)return(snapshot().bits&2)!=0;return origPressed(info);}
+static bool pressed(const void* info){
+    // B remains suppressed until release when closing menu mode.
+    static bool blockedB=false;
+    bool down=(snapshot().bits&2)!=0;
+    if(menuMode&&down)blockedB=true;
+    if(!down)blockedB=false;
+    if(menuMode||blockedB)return false;
+    if(active&&nativeMode)return down;
+    return origPressed(info);
+}
 template<class T> static bool hook(void* c,const char* name,int n,T replacement,T* original){
     if(!c)return false;
     auto m=api.class_get_method_from_name(c,name,n);
@@ -425,6 +581,7 @@ static void install(){
         OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");
         OPTIONAL(method_get_param_count,"method_get_param_count");OPTIONAL(method_get_param,"method_get_param");
         OPTIONAL(type_get_name,"type_get_name");OPTIONAL(free_mem,"free");
+        OPTIONAL(array_length,"array_length");OPTIONAL(string_length,"string_length");OPTIONAL(string_chars,"string_chars");
 #undef OPTIONAL
         auto domain=api.domain_get();if(!domain){dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         auto thread=api.thread_attach(domain);
@@ -442,6 +599,15 @@ static void install(){
         prefsClass=klass("UnityEngine","PlayerPrefs");
         freecamClass=klass("","GillaFreecam");
         killcamClass=klass("","KillCam");
+        findMenuObjects=exact(objectClass,"FindObjectsByType",{"System.Type","UnityEngine.FindObjectsSortMode"});
+        arrayGet=exact(klass("System","Array"),"GetValue",{"System.Int32"});
+        projectPoint=exact(cameraClass,"WorldToViewportPoint",{"UnityEngine.Vector3"});
+        menuRay=exact(physicsClass,"Raycast",{"UnityEngine.Vector3","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
+        menuTypes.clear();
+        for(auto name:{"PressKey","GillaDoorButton","GillaModeButton","BecomeMonsterButton"}){
+            if(auto c=klass("",name))menuTypes.push_back(c);
+        }
+        if(!findMenuObjects||!arrayGet||!projectPoint||!menuRay)LOG("Menu API incomplete: no world-button selection");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
@@ -456,6 +622,7 @@ static void install(){
     }
     LOG("IL2CPP initialization timed out; original game untouched");
 }
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*,void*){
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
+    vm=javaVm;
     LOG("Native Xbox library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }

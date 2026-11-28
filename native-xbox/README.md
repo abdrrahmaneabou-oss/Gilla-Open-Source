@@ -14,4 +14,6 @@ Implemented (not yet runtime verified):
 - ShadowHook 2.0.1 hook on Unity's Player.Update; no managed physics calls from background worker.
 - Logs tagged GillaXbox: native library load, hook results, first Unity frame, input mode.
 
+- Share/Capture toggles Menu Mode. D-pad arrows select nearby visible original world buttons spatially, A calls their original Click handler, B presses an explicit nearby cancel/back key if available and exits. HUD shows mode and projected selected-button frame. Supports PressKey (map votes and computer keys), GillaDoorButton, GillaModeButton and BecomeMonsterButton. Share mappings are provisional (MEDIA_RECORD, BUTTON_1, F12); log unmapped key/scan codes and test the physical controller. Other bespoke drag/panel interfaces are not yet supported. No game pause or network changes.
+
 Not yet included: physical crouch, climbing, aim-dot interaction, hand tracking-driver coordination, XR fallback grip/trigger/jump. Runtime verification on target Android/XR environment is required, especially local avatar rendering, URP/XR camera output, camera clipping and view persistence. No claim of working gameplay before testing.
