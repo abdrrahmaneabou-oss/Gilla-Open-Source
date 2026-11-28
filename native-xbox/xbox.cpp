@@ -742,7 +742,10 @@ static JoySample readJoystick(){
 }
 static void applyPitch(void* head){
     if(!head)return;
-    auto e=get<Vec3>(head,"get_localEulerAngles");
+    // A failed getter is not a zero rotation: preserve the original yaw/roll.
+    auto raw=call(head,"get_localEulerAngles");if(!raw)return;
+    auto e=unbox<Vec3>(raw);
+    if(!finite(e.x)||!finite(e.y)||!finite(e.z)||!finite(pitch))return;
     e.x=pitch;
     set(head,"set_localEulerAngles",e);
 }
@@ -1357,7 +1360,7 @@ static void updated(void* p,const void* info){
     }
     if(active&&cap!=savedCollider){stop(p,false,false);previous=in.bits;origUpdate(p,info);return;}
     if(!active&&!manualOff&&!chord&&MonoClock::now()>=activateAfter&&(in.present||bridgeTime>.35f||(in.bits&(64|32))||(actionEdges&(1|2|16|32|64)))){
-        if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
+        if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){fixedWishReady=false;previous=in.bits;origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         savedCollider=cap;colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
         pitch=get<Vec3>(head,"get_localEulerAngles").x;if(pitch>180)pitch-=360;
@@ -1444,6 +1447,9 @@ static void updated(void* p,const void* info){
     Vec3 v{};
     static unsigned velocityFailures=0;
     auto failedVelocity=[&](){
+        // FixedUpdate must not continue applying the previous frame's wish
+        // after a failed read/write in the current frame.
+        fixedWishReady=false;fixedWish={};
         if(++velocityFailures==1)LOG("INPUT velocity access failed; will retry");
         if(velocityFailures>=3){LOG("INPUT velocity API failed three frames; restoring original control");stop(p,false,true);activateAfter=MonoClock::now()+std::chrono::milliseconds(250);velocityFailures=0;origUpdate(p,info);}
         previous=in.bits;
