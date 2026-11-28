@@ -147,6 +147,12 @@ static void* prefsClass=nullptr;
 static void* freecamClass=nullptr;
 static void* killcamClass=nullptr;
 static void* baseCam=nullptr;
+static void* presentationObject=nullptr;
+static void* presentationCam=nullptr;
+static int originalStereoEye=0;
+static bool stereoEyeChanged=false;
+static void* urpCameraDataClass=nullptr;
+static void* xrSettingsClass=nullptr;
 static void* viewTransform=nullptr;
 static int baseMask=0;
 static bool maskSaved=false,thirdWanted=false,prefsLoaded=false,viewArmed=false;
@@ -181,6 +187,8 @@ static void* climbRay=nullptr;
 static void* hitClass=nullptr;
 static void* sweepMethod=nullptr;
 static void* groundCast=nullptr;
+static void* jumpForce=nullptr;
+static float jumpCooldown=0;
 static float jumpBuffer=0;
 struct ClimbState {
     bool on=false,gravity=true,mantle=false;
@@ -308,6 +316,11 @@ static void restoreCameraPosition(){
     viewMoved=false;
 }
 static void destroyThird(){
+    if(alive(presentationCam))set(presentationCam,"set_enabled",false);
+    if(stereoEyeChanged&&alive(baseCam))set(baseCam,"set_stereoTargetEye",originalStereoEye);
+    stereoEyeChanged=false;
+    if(alive(presentationObject)){void* a[]={presentationObject};invoke(method(objectClass,"Destroy",1),nullptr,a);}
+    presentationObject=nullptr;presentationCam=nullptr;
     restoreCameraPosition();
     if(alive(baseCam)){
         if(viewMatrix)call(baseCam,"ResetWorldToCameraMatrix");
@@ -322,13 +335,13 @@ static void loadView(){
     prefsLoaded=true;
     // Use a new preference key; never boot into the failed legacy camera mode.
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView08");
+    auto key=api.string_new("GillaXboxView09");
     int def=0;void* a[]={key,&def};
     thirdWanted=unbox<int>(invoke(method(prefsClass,"GetInt",2),nullptr,a))!=0;
 }
 static void saveView(){
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView08");
+    auto key=api.string_new("GillaXboxView09");
     int value=thirdWanted?1:0;void* a[]={key,&value};
     invoke(method(prefsClass,"SetInt",2),nullptr,a);
     // Unity flushes PlayerPrefs on normal app lifecycle; no synchronous
@@ -359,81 +372,83 @@ static Vec3 safeOffset(Vec3 origin,Vec3 offset){
     }
     return dir*std::max(0.f,lo-.08f);
 }
-static bool validMatrix(const Mat4& m){
-    for(float v:m.m)if(!finite(v))return false;
-    return std::abs(m.m[15]-1.f)<.01f&&
-           std::abs(m.m[3])+std::abs(m.m[7])+std::abs(m.m[11])<.01f&&
-           std::abs(m.m[0])+std::abs(m.m[4])+std::abs(m.m[8])>.5f;
+// Dedicated presentation camera: the XR renderer receives a real Transform,
+// not a per-eye matrix override. The original tagged gameplay camera stays
+// enabled and at the real head. In XR only, transfer its eye output to the
+// new untagged camera; restore the original eye mask on every exit.
+template<typename T> static bool checkedSet(void* o,const char* name,T value){
+    if(!o)return false;auto m=method(api.object_get_class(o),name,1);if(!m)return false;
+    void* a[]={&value};void* ex=nullptr;api.runtime_invoke(m,o,a,&ex);return ex==nullptr;
 }
-static Mat4 offsetMatrix(Mat4 m,Vec3 offset){
-    // V' = V * T(-offset), preserving rotation, XR eye separation and
-    // the original projection. Matrix4x4 stores columns contiguously.
-    for(int row=0;row<4;row++)
-        m.m[12+row]-=m.m[row]*offset.x+m.m[4+row]*offset.y+m.m[8+row]*offset.z;
-    return m;
-}
-static bool sameMatrix(const Mat4& a,const Mat4& b){
-    if(!validMatrix(a)||!validMatrix(b))return false;
-    for(int i=0;i<16;i++)if(std::abs(a.m[i]-b.m[i])>.002f)return false;
-    return true;
-}
-static bool cameraLeafOfHead(void* tr,void* head){
-    // A distinct leaf under the tracked head can be offset physically
-    // without moving the head collider, hand rig, avatar or player root.
-    if(!alive(tr)||tr==head||get<int>(tr,"get_childCount",-1)!=0)return false;
-    auto parent=call(tr,"get_parent");
-    for(int i=0;i<32&&alive(parent);i++,parent=call(parent,"get_parent"))
-        if(parent==head)return true;
-    return false;
-}
-static bool moveCameraLeaf(void* tr,Vec3 offset){
-    auto parent=call(tr,"get_parent");
-    if(!alive(parent))return false;
-    restoreCameraPosition();
-    Vec3 local=get<Vec3>(tr,"get_localPosition");
-    void* a[]={&offset};auto converted=call(parent,"InverseTransformVector",1,a);
-    if(!converted)return false;
-    auto delta=unbox<Vec3>(converted);
-    auto want=local+delta;
-    auto before=get<Vec3>(tr,"get_position");
-    set(tr,"set_localPosition",want);
-    viewTransform=tr;viewBaseLocal=local;viewLastLocal=want;viewMoved=true;
-    auto after=get<Vec3>(tr,"get_position");
-    if(length(after+before*(-1.f)+offset*(-1.f))>.025f){restoreCameraPosition();return false;}
-    return true;
-}
-static bool matrixCamera(void* camera,Vec3 offset){
-    auto c=api.object_get_class(camera);
-    if(!method(c,"get_worldToCameraMatrix",0)||!method(c,"set_worldToCameraMatrix",1)||
-       !method(c,"ResetWorldToCameraMatrix",0))return false;
-    call(camera,"ResetWorldToCameraMatrix");
-    auto original=call(camera,"get_worldToCameraMatrix");
-    if(!original)return false;
-    auto m=unbox<Mat4>(original);
-    if(!validMatrix(m))return false;
-    auto want=offsetMatrix(m,offset);
-    if(!validMatrix(want))return false;
-    set(camera,"set_worldToCameraMatrix",want);viewMatrix=true;
-    if(!sameMatrix(get<Mat4>(camera,"get_worldToCameraMatrix"),want))return false;
-    bool stereo=get<bool>(camera,"get_stereoEnabled");
-    if(stereo){
-        // For XR the individual eye views must move too. Preserve each
-        // original eye's transform, never copy one eye into the other.
-        auto getEye=method(c,"GetStereoViewMatrix",1);
-        auto setEye=method(c,"SetStereoViewMatrix",2);
-        auto resetEye=method(c,"ResetStereoViewMatrices",0);
-        if(!getEye||!setEye||!resetEye)return false;
-        invoke(resetEye,camera);viewStereo=true;
-        for(int eye=0;eye<2;eye++){
-            void* ea[]={&eye};
-            auto raw=invoke(getEye,camera,ea);if(!raw)return false;
-            auto eyeBase=unbox<Mat4>(raw);if(!validMatrix(eyeBase))return false;
-            auto eyeWant=offsetMatrix(eyeBase,offset);
-            void* args[]={&eye,&eyeWant};invoke(setEye,camera,args);
-            auto got=invoke(getEye,camera,ea);
-            if(!got||!sameMatrix(unbox<Mat4>(got),eyeWant))return false;
+static bool createPresentation(void* original){
+    if(!alive(original)||!cameraClass||!gameObjectClass||!api.object_new||
+       !api.class_get_type||!api.type_get_object||!api.string_new)return false;
+    auto add=exact(gameObjectClass,"AddComponent",{"System.Type"});
+    auto ctor=exact(gameObjectClass,".ctor",{"System.String"});
+    auto copy=exact(cameraClass,"CopyFrom",{"UnityEngine.Camera"});
+    if(!add||!ctor||!copy)return false;
+    presentationObject=api.object_new(gameObjectClass);
+    if(!presentationObject)return false;
+    auto name=api.string_new("GillaXboxPresentation09");void* ca[]={name};invoke(ctor,presentationObject,ca);
+    if(!alive(presentationObject))return false;
+    // New object is untagged. Disable it during component setup.
+    bool off=false;void* oa[]={&off};call(presentationObject,"SetActive",1,oa);
+    // No cloned rig, AudioListener, TrackedPose or network component.
+    auto type=api.type_get_object(api.class_get_type(cameraClass));
+    if(!type)return false;
+    void* aa[]={type};presentationCam=invoke(add,presentationObject,aa);
+    if(!alive(presentationCam))return false;
+    if(!checkedSet(presentationCam,"set_enabled",false))return false;
+    void* cp[]={original};void* ex=nullptr;api.runtime_invoke(copy,presentationCam,cp,&ex);
+    if(ex)return false;
+    if(!checkedSet(presentationCam,"set_enabled",false))return false;
+    // CopyFrom does not copy URP's separate component. Explicitly configure
+    // a Base camera, and explicitly opt into XR when that API exists.
+    if(urpCameraDataClass){
+        auto urpType=api.type_get_object(api.class_get_type(urpCameraDataClass));
+        if(urpType){
+            void* ua[]={urpType};
+            auto data=invoke(add,presentationObject,ua);
+            if(alive(data)){
+                checkedSet(data,"set_renderType",0);
+                checkedSet(data,"set_allowXRRendering",true);
+            }
         }
-    }else if(viewStereo){call(camera,"ResetStereoViewMatrices");viewStereo=false;}
+    }
+    bool xrActive=get<bool>(original,"get_stereoEnabled")||
+        unbox<bool>(invoke(method(xrSettingsClass,"get_isDeviceActive",0),nullptr));
+    auto eyeValue=call(original,"get_stereoTargetEye");
+    if(xrActive&&!eyeValue)return false;
+    originalStereoEye=unbox<int>(eyeValue,3);
+    if(!checkedSet(presentationCam,"set_depth",get<float>(original,"get_depth")+10.f))return false;
+    checkedSet(presentationCam,"set_clearFlags",2); // SolidColor: no original scene bleed-through
+    checkedSet(presentationCam,"set_nearClipPlane",.035f);
+    if(xrActive&&!checkedSet(presentationCam,"set_stereoTargetEye",3))return false;
+    if(xrActive&&get<int>(presentationCam,"get_stereoTargetEye",-1)!=3)return false;
+    LOG("VIEW presentation prepared XR=%d original eye=%d",xrActive,originalStereoEye);
+    return true;
+}
+static bool presentFrom(void* original,void* head,Vec3 offset,int mask){
+    auto tr=transform(presentationCam);
+    if(!alive(tr))return false;
+    auto pos=get<Vec3>(head,"get_position")+offset;
+    auto rot=get<Quat>(head,"get_rotation");
+    if(!checkedSet(tr,"set_position",pos)||!checkedSet(tr,"set_rotation",rot)||
+       !checkedSet(presentationCam,"set_cullingMask",mask))return false;
+    if(length(get<Vec3>(tr,"get_position")+pos*(-1.f))>.025f)return false;
+    if(!get<bool>(presentationCam,"get_enabled")){
+        bool xrActive=get<bool>(original,"get_stereoEnabled")||
+            unbox<bool>(invoke(method(xrSettingsClass,"get_isDeviceActive",0),nullptr));
+        bool on=true;void* oa[]={&on};call(presentationObject,"SetActive",1,oa);
+        if(!checkedSet(presentationCam,"set_enabled",true)||!get<bool>(presentationCam,"get_enabled"))return false;
+        if(xrActive&&originalStereoEye!=0){
+            // Keep Camera.main valid for gameplay queries. Remove only its
+            // stereo output after the replacement is fully configured.
+            stereoEyeChanged=true;
+            if(!checkedSet(original,"set_stereoTargetEye",0)||get<int>(original,"get_stereoTargetEye",-1)!=0)return false;
+        }
+        LOG("VIEW physical camera enabled, XR=%d",xrActive);
+    }
     return true;
 }
 static void renderView(void* head,float dt,bool advance){
@@ -441,7 +456,6 @@ static void renderView(void* head,float dt,bool advance){
     loadView();
     if(!thirdWanted&&viewBlend<=0.f){if(baseCam)destroyThird();viewStatus("FIRST PERSON");return;}
     if(MonoClock::now()<viewRetryAt||!alive(head))return;
-    // Retain the game's ownership of death/freecam and never touch their cameras.
     void* kill=nullptr;
     if(killcamClass&&api.field_static_get_value){
         auto f=cachedField(killcamClass,"Local");
@@ -456,12 +470,8 @@ static void renderView(void* head,float dt,bool advance){
         if(baseCam)destroyThird();deferViewRetry();viewStatus("WAITING / MAIN CAMERA");return;
     }
     if(baseCam&&baseCam!=original)destroyThird();
-    if(!baseCam){
-        baseCam=original;baseMask=get<int>(original,"get_cullingMask",-1);maskSaved=true;
-    }
+    if(!baseCam){baseCam=original;baseMask=get<int>(original,"get_cullingMask",-1);}
     if(!cameraCast&&!menuRay){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / COLLISION API");return;}
-    auto tr=transform(original);
-    if(!alive(tr)){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / CAMERA TRANSFORM");return;}
     if(advance){
         viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
         if(!thirdWanted&&viewBlend<=0.f){destroyThird();viewStatus("FIRST PERSON");return;}
@@ -470,31 +480,18 @@ static void renderView(void* head,float dt,bool advance){
         viewSafe=safeOffset(get<Vec3>(head,"get_position"),(forward*(-ViewDistance)+up*ViewHeight)*t);
     }
     if(length(viewSafe)<.02f){
-        // A wall may temporarily force the first-person position.
-        restoreCameraPosition();
-        if(viewMatrix)call(original,"ResetWorldToCameraMatrix");
-        if(viewStereo)call(original,"ResetStereoViewMatrices");
-        viewMatrix=viewStereo=false;
-        set(original,"set_cullingMask",baseMask);viewStatus("THIRD PERSON / CLOSE TO WALL");return;
+        if(alive(presentationCam))set(presentationCam,"set_enabled",false);
+        if(stereoEyeChanged){set(original,"set_stereoTargetEye",originalStereoEye);stereoEyeChanged=false;}
+        viewStatus("THIRD PERSON / CLOSE TO WALL");return;
     }
-    bool ok=false;
-    if(cameraLeafOfHead(tr,head)){
-        if(viewMatrix)call(original,"ResetWorldToCameraMatrix");
-        if(viewStereo)call(original,"ResetStereoViewMatrices");
-        viewMatrix=viewStereo=false;
-        ok=moveCameraLeaf(tr,viewSafe);
-        if(ok)viewStatus("THIRD PERSON / ORIGINAL CAMERA POSITION");
+    if(!alive(presentationCam)&&!createPresentation(original)){
+        destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / PHYSICAL CAMERA CREATE");return;
     }
-    if(!ok){
-        restoreCameraPosition();
-        ok=matrixCamera(original,viewSafe);
-        if(ok)viewStatus(viewStereo?"THIRD PERSON / XR EYE MATRICES":"THIRD PERSON / VIEW MATRIX");
-    }
-    if(!ok){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / CAMERA WRITE FAILED");return;}
-    // Local avatar body is on MirrorOnly; first-person meshes are on
-    // FirstPerson (confirmed in original TagManager). Preserve all other layers.
     int mask=length(viewSafe)>.40f?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
-    if(mask!=0&&get<int>(original,"get_cullingMask")!=mask)set(original,"set_cullingMask",mask);
+    if(!mask||!presentFrom(original,head,viewSafe,mask)){
+        destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / PHYSICAL CAMERA WRITE");return;
+    }
+    viewStatus("THIRD PERSON / PHYSICAL CAMERA");
 }
 // Menu interactions use original world buttons and their existing Click handlers.
 struct MenuChoice{void* obj;int id;Vec3 pos;Vec3 screen;float range;bool back;};
@@ -689,7 +686,7 @@ static bool writeVelocity(void* body,Vec3 v){
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
-    endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;
+    endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;
     // Restore geometry before reinitializing the original locomotion.
     if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
     if(active&&(neutralize||reinitialize)&&alive(p)){
@@ -710,39 +707,75 @@ static bool colliderBounds(void* collider,Bounds3& out){
 static bool supportHit(void* p,void* body,unsigned char* storage){
     if(!hitClass||!api.value_box)return false;
     auto hit=api.value_box(hitClass,storage);if(!hit)return false;
-    if(get<Vec3>(hit,"get_normal").y<.5f)return false;
+    // RaycastHit is a value type. Read its stored fields before using
+    // property invocation (which differs between IL2CPP value-type thunks).
+    auto normal=field<Vec3>(hit,"m_Normal",Vec3{});
+    if(length(normal)<.1f)normal=get<Vec3>(hit,"get_normal");
+    if(!validVelocity(normal)||normal.y<.5f)return false;
     auto collider=call(hit,"get_collider");
-    if(!alive(collider)||call(collider,"get_attachedRigidbody")==body)return false;
-    auto root=transform(p),tr=transform(collider);
-    for(int i=0;i<32&&alive(tr);i++,tr=call(tr,"get_parent"))if(tr==root)return false;
-    return true;
+    if(alive(collider)){
+        if(call(collider,"get_attachedRigidbody")==body)return false;
+        auto root=transform(p),tr=transform(collider);
+        for(int i=0;i<32&&alive(tr);i++,tr=call(tr,"get_parent"))if(tr==root)return false;
+        return true;
+    }
+    // If the value-type property is unavailable, validate its native ID
+    // against the actual local head and body colliders. PlayerRig, Apes and
+    // visual-only layers are excluded by every cast below.
+    int id=field<int>(hit,"m_Collider",0);if(!id)return false;
+    auto head=field<void*>(p,"headCollider"),cap=field<void*>(p,"bodyCollider");
+    auto headId=call(head,"GetInstanceID"),capId=call(cap,"GetInstanceID");
+    return headId&&capId&&id!=unbox<int>(headId)&&id!=unbox<int>(capId);
 }
 static bool ground(void* p,void* body,void* cap){
     Bounds3 b;Vec3 down{0,-1,0};int ignore=1;
-    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34;
-    if(!mask)mask=~0x1F34;
+    // Match the desktop rig's broad ground query, excluding known player,
+    // UI, trigger and visual-only layers. Do not intersect with the VR hand
+    // locomotion mask: a walkable floor need not be grippable by a hand.
+    int mask=~0x1F34;
+    auto sphere=[&](Vec3 origin,float radius,float range){
+        if(!groundCast)return false;
+        alignas(16) unsigned char hit[128]={};
+        void* a[]={&origin,&radius,&down,hit,&range,&mask,&ignore};
+        return unbox<bool>(invoke(groundCast,nullptr,a))&&supportHit(p,body,hit);
+    };
+    auto ray=[&](Vec3 origin,float range){
+        if(!climbRay)return false;
+        alignas(16) unsigned char hit[128]={};
+        void* a[]={&origin,&down,hit,&range,&mask,&ignore};
+        return unbox<bool>(invoke(climbRay,nullptr,a))&&supportHit(p,body,hit);
+    };
     if(colliderBounds(cap,b)){
-        float radius=clamp(std::min(b.extents.x,b.extents.z)*.65f,.04f,.20f);
-        Vec3 origin{b.center.x,b.center.y-b.extents.y+radius+.10f,b.center.z};
-        float range=.30f;alignas(16) unsigned char hit[128]={};
-        if(groundCast){
-            void* a[]={&origin,&radius,&down,hit,&range,&mask,&ignore};
-            if(unbox<bool>(invoke(groundCast,nullptr,a))&&supportHit(p,body,hit))return true;
+        float radius=clamp(std::min(b.extents.x,b.extents.z)*.65f,.035f,.20f);
+        float bottom=b.center.y-b.extents.y;
+        Vec3 origin{b.center.x,bottom+radius+.18f,b.center.z};
+        if(sphere(origin,radius,.36f))return true;
+        for(Vec3 off:{Vec3{},Vec3{radius,0,0},Vec3{-radius,0,0},Vec3{0,0,radius},Vec3{0,0,-radius}}){
+            Vec3 from=origin+off;from.y=bottom+.22f;
+            if(ray(from,.40f))return true;
         }
-        if(climbRay){
-            for(Vec3 off:{Vec3{},Vec3{radius,0,0},Vec3{-radius,0,0},Vec3{0,0,radius},Vec3{0,0,-radius}}){
-                Vec3 start=origin+off;start.y-=radius;float dist=.30f;
-                std::memset(hit,0,sizeof(hit));void* a[]={&start,&down,hit,&dist,&mask,&ignore};
-                if(unbox<bool>(invoke(climbRay,nullptr,a))&&supportHit(p,body,hit))return true;
-            }
+        // The reconstructed original desktop rig casts from the player
+        // origin + 0.6 m. Use it only if consistent with actual capsule feet.
+        auto root=transform(p);
+        auto raw=call(root,"get_position");
+        if(raw){
+            auto feet=unbox<Vec3>(raw);
+            if(validVelocity(feet)&&std::abs(feet.y-bottom)<=.35f&&
+               sphere(feet+Vec3{0,.6f,0},.2f,.75f))return true;
         }
     }
     if(sweepMethod){
-        alignas(16) unsigned char hit[128]={};float dist=.20f;
+        alignas(16) unsigned char hit[128]={};float dist=.22f;
         void* a[]={&down,hit,&dist,&ignore};
         if(unbox<bool>(invoke(sweepMethod,body,a))&&supportHit(p,body,hit))return true;
     }
     return false;
+}
+static bool applyJumpImpulse(void* body,float delta){
+    if(!jumpForce||!finite(delta)||delta<=0)return false;
+    Vec3 impulse{0,delta,0};int mode=2; // ForceMode.VelocityChange
+    void* a[]={&impulse,&mode};void* ex=nullptr;
+    api.runtime_invoke(jumpForce,body,a,&ex);return ex==nullptr;
 }
 // Remaining fraction of the stick input after the hand reaches a limit.
 // The camera receives only the overflow, including a partial boundary frame.
@@ -753,6 +786,15 @@ static float aimAxis(float& angle,float input,float rate,float limit,float dt){
     float excess=delta-(next-angle);
     angle=next;
     return std::abs(excess)<.0001f?0:clamp(excess/(rate*dt),-1,1);
+}
+static float centerHandAngle(float angle,float dt){
+    // At 60/90/120 Hz, the same exponential decay; snap the final fraction.
+    float next=angle*std::exp(-18.f*std::max(0.f,dt));
+    return std::abs(next)<.25f?0.f:next;
+}
+static void recenterHand(int h,float dt){
+    aims[h].yaw=centerHandAngle(aims[h].yaw,dt);
+    aims[h].pitch=centerHandAngle(aims[h].pitch,dt);
 }
 static Vec2 aimHand(int h,Vec2 stick,float dt){
     return {aimAxis(aims[h].yaw,stick.x,HandYawRate,HandYawLimit,dt),
@@ -1372,7 +1414,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 08 RELIABILITY native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 09 VIEW JUMP HANDS native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1475,6 +1517,8 @@ static void updated(void* p,const void* info){
     applyGrip();
     Vec2 walking=leftAim?Vec2{}:left;
     Vec2 camera=rightAim?Vec2{}:look;
+    if(!aimLeftHeld)recenterHand(0,dt);
+    if(!aimRightHeld)recenterHand(1,dt);
     Vec2 overflowL=leftAim?aimHand(0,left,dt):Vec2{};
     Vec2 overflowR=rightAim?aimHand(1,look,dt):Vec2{};
     Vec2 overflow=combineEdge(overflowL,overflowR);
@@ -1511,7 +1555,8 @@ static void updated(void* p,const void* info){
         previous=in.bits;
     };
     if(!readVelocity(body,v)){failedVelocity();return;}
-    bool jumped=false;
+    bool jumped=false;float queuedImpulse=0;
+    jumpCooldown=std::max(0.f,jumpCooldown-dt);
     if(climb.on&&(motionEdges&2)){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
     }
@@ -1539,24 +1584,36 @@ static void updated(void* p,const void* info){
     float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
     if(suppressActions||menuMode||climb.on)jumpBuffer=0;
-    else if(!jumped&&(motionEdges&2))jumpBuffer=.16f;
+    else if(!jumped&&(motionEdges&2))jumpBuffer=.25f;
     if(jumpBuffer>0&&!jumped){
-        if(v.y<=.5f&&ground(p,body,cap)){
+        bool gravityOn=get<bool>(body,"get_useGravity");
+        int constraints=get<int>(body,"get_constraints");
+        if(jumpCooldown<=0&&v.y<=.5f&&gravityOn&&!(constraints&4)&&ground(p,body,cap)){
             jumpBuffer=0;
             if(crouch&&!setCrouch(p,cap,head,false)){result(2,"JUMP refused / overhead");}
             else{
                 Vec3 gravity=unbox<Vec3>(invoke(method(physicsClass,"get_gravity",0),nullptr),{0,-7.6f,0});
-                v.y=std::sqrt(2.f*clamp(std::abs(gravity.y),1.f,20.f)*2.f);
-                jumped=true;result(2,"JUMP velocity requested");
-                LOG("JUMP requested vy=%.3f gravity=%.3f constraints=%d useGravity=%d",v.y,gravity.y,get<int>(body,"get_constraints"),get<bool>(body,"get_useGravity"));
+                float target=std::sqrt(2.f*clamp(std::abs(gravity.y),1.f,20.f)*2.f);
+                // Queue a mass-independent physics-step impulse rather than
+                // relying only on an Update-time velocity write. If the exact
+                // AddForce overload is absent, use the original direct velocity path.
+                queuedImpulse=std::max(0.f,target-v.y);
+                if(!jumpForce){v.y=target;queuedImpulse=0;}
+                jumped=true;jumpCooldown=.35f;result(2,"JUMP support verified / physics queued");
+                LOG("JUMP support verified target=%.3f gravity=%.3f constraints=%d forceAPI=%d",target,gravity.y,constraints,jumpForce!=nullptr);
             }
         }else{
             jumpBuffer=std::max(0.f,jumpBuffer-dt);
-            if(jumpBuffer<=0){result(2,"JUMP refused / support not verified");LOG("JUMP no support; sphere=%d ray=%d sweep=%d vy=%.3f",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y);}
+            if(jumpBuffer<=0){result(2,"JUMP refused / support or body state");LOG("JUMP refused: sphere=%d ray=%d sweep=%d vy=%.3f gravity=%d constraints=%d",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y,gravityOn,constraints);}
         }
     }
     if(!writeVelocity(body,v)){failedVelocity();return;}velocityFailures=0;
-    if(jumped)LOG("JUMP velocity readback %.3f",get<Vec3>(body,"get_linearVelocity").y);
+    if(queuedImpulse>0&&!applyJumpImpulse(body,queuedImpulse)){
+        v.y+=queuedImpulse;
+        if(!writeVelocity(body,v)){failedVelocity();return;}
+        LOG("JUMP AddForce unavailable at runtime; used velocity fallback");
+    }
+    if(jumped)LOG("JUMP requested, immediate vy=%.3f",get<Vec3>(body,"get_linearVelocity").y);
     {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
     // The latched grips were applied before locomotion, including climbing frames.
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
@@ -1653,6 +1710,8 @@ static void install(){
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
         xrDevicesClass=klass("UnityEngine.XR","InputDevices");
         cameraClass=klass("UnityEngine","Camera");
+        urpCameraDataClass=klass("UnityEngine.Rendering.Universal","UniversalAdditionalCameraData");
+        xrSettingsClass=klass("UnityEngine.XR","XRSettings");
         gameObjectClass=klass("UnityEngine","GameObject");
         objectClass=klass("UnityEngine","Object");
         physicsClass=klass("UnityEngine","Physics");
@@ -1672,7 +1731,9 @@ static void install(){
         hitClass=klass("UnityEngine","RaycastHit");
         climbRay=exact(physicsClass,"Raycast",{"UnityEngine.Vector3","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         groundCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
-        sweepMethod=exact(klass("UnityEngine","Rigidbody"),"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
+        auto rigidbodyClass=klass("UnityEngine","Rigidbody");
+        sweepMethod=exact(rigidbodyClass,"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
+        jumpForce=exact(rigidbodyClass,"AddForce",{"UnityEngine.Vector3","UnityEngine.ForceMode"});
         if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Climb unavailable: exact physics API missing");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast&&!menuRay)LOG("Third person unavailable: no camera clearance API");
@@ -1692,5 +1753,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 08 RELIABILITY native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 09 VIEW JUMP HANDS native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
