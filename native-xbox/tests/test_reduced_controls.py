@@ -10,7 +10,7 @@ def definition(signature):
         depth+=(s[i]=="{")-(s[i]=="}");i+=1
     return s[start:i]+(";" if signature.startswith("struct ") else "")
 parts=["#include <algorithm>\n#include <cmath>\n#include <cassert>\n#include <cstdio>\nstatic constexpr unsigned RemovedBits=4u|8u|128u;",
-       *[definition(x) for x in ["static bool finite(","static float clamp(","static unsigned retainedButtons(","static unsigned locomotionEdges(","struct PressureChannel","static float handReachResponse(")]]
+       *[definition(x) for x in ["static bool finite(","static float clamp(","static unsigned retainedButtons(","static unsigned mergedActionEdges(","static unsigned locomotionEdges(","struct PressureChannel","static float handReachResponse(")]]
 parts.append(r"""
 int main(){
     unsigned count=0;
@@ -23,7 +23,19 @@ int main(){
             ++count;
         }
     }
+    // Unity sees the down first, then Android reports the same physical down.
+    for(unsigned bit:{1u,2u,16u,32u,64u,1024u}){
+        assert(mergedActionEdges(0,0,bit,0)==bit);
+        assert(mergedActionEdges(bit,0,bit,bit)==0);
+        assert(mergedActionEdges(bit,bit,bit,bit)==bit);
+        assert(mergedActionEdges(bit,bit,0,0)==bit);
+        assert(mergedActionEdges(0,bit,0,bit)==0);
+    }
     PressureChannel p;
+    assert(p.update(0,true,false,0,false,true)==1);
+    assert(p.update(0,true,false,0,false,false)==0);
+    assert(p.update(0,true,false,1,false,false)==1);
+    assert(p.update(0,true,false,0,false,false)==0);
     assert(p.update(1,true,false,-1,false,false)==1);
     assert(p.update(0,true,false,-1,false,false)==0);
     assert(p.update(0,false,false,-1,false,true)==1);
