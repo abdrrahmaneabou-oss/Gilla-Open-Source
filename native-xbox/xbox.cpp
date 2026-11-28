@@ -31,6 +31,7 @@ static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|64|128|512;
 static constexpr float AimOn=.12f,AimOff=.08f;
 static bool aimLatched(float v,bool was){return v>=(was?AimOff:AimOn);}
 static unsigned reachSelection(float lt,float rt){return (lt>=AimOn?1u:0u)|(rt>=AimOn?2u:0u);}
+static bool nativeLeftAim=false,nativeRightAim=false;
 static unsigned pendingReleased=0;
 static unsigned pendingGripSelection=0;
 static unsigned pendingMenuEdges=0;
@@ -51,15 +52,17 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
+    if(axes&4)nativeLeftAim=aimLatched(clamp(lt,0,1),nativeLeftAim);else nativeLeftAim=false;
+    if(axes&8)nativeRightAim=aimLatched(clamp(rt,0,1),nativeRightAim);else nativeRightAim=false;
     if(rising&1){
         // Capture the trigger selection at A-down, not at a later Unity frame.
         // Bits 2/3 record which analog channels were actually provided.
-        pendingGripSelection=reachSelection(lt,rt)|((unsigned(axes)&12u));
+        pendingGripSelection=(nativeLeftAim?1u:0u)|(nativeRightAim?2u:0u)|((unsigned(axes)&12u));
     }
     input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known)};
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
-    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;
+    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;nativeLeftAim=nativeRightAim=false;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
@@ -1057,7 +1060,7 @@ static bool climbVelocity(void* p,void* body,void* cap,void* head,Vec2 stick,flo
                 else out={};
             }else{
                 // A floor beneath the capsule ends downward climbing.
-                if(stick.y<-.1f&&ground(body)){endClimb();return false;}
+                if(stick.y<-.1f&&ground(p,body,cap)){endClimb();return false;}
                 float correction=clamp((wall.distance-ClimbGap)*7.f,-1.f,1.f);
                 out=desired+inward*correction;
             }
@@ -1134,6 +1137,13 @@ static void hand(void* p,bool right,void* head,const HandBasis& basis){
     if(method(api.object_get_class(p),"FollowerToHand",2)){
         void* a[]={follower,&target};call(p,"FollowerToHand",2,a);
     }else set(follower,"set_position",target);
+}
+static unsigned locomotionEdges(unsigned edges,bool bufferedJump){
+    unsigned motion=edges&(2u|8u|4u|64u);
+    unsigned winner=(motion&2u)||bufferedJump?2u:(motion&8u)?8u:(motion&4u)?4u:(motion&64u)?64u:0u;
+    // A buffered jump suppresses conflicting transitions but must never
+    // synthesize a new B press or keep extending the buffer.
+    return (edges&~(2u|8u|4u|64u))|(motion&winner);
 }
 static void updated(void* p,const void* info){
     using PerfClock=std::chrono::steady_clock;
@@ -1293,6 +1303,9 @@ static void updated(void* p,const void* info){
     if(!in.present){
         if(mag(left)>.45f||mag(look)>.45f)bridgeTime+=dt;else bridgeTime=0;
     }
+    // Cancel is higher priority than confirm. A menu action may change
+    // scene/player ownership; never continue with stale gameplay objects.
+    if(menuMode&&(menuEdges&2))menuEdges&=~1u;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     auto head=transform(field<void*>(p,"headCollider"));
     if(menuMode){
@@ -1302,13 +1315,14 @@ static void updated(void* p,const void* info){
             if(menuEdges&1)result(1,"MENU confirm requested");
             if(menuEdges&2)result(2,"MENU cancel requested");
             for(unsigned bit:{UpBit,DownBit,LeftBit,RightBit})if(menuEdges&bit)result(bit,"MENU navigation requested");
+            if(menuEdges&3){jumpBuffer=0;previous=in.bits;return;}
         }
     }
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|8))||(actionEdges&(2|4|8|16|64))||(in.bits&512))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|8|32))||(actionEdges&(1|2|4|8|16|32|64)))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -1318,11 +1332,15 @@ static void updated(void* p,const void* info){
     }
     if(!active||chord){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
+    if(suppressActions)jumpBuffer=0;
+    unsigned motionEdges=suppressActions?0:locomotionEdges(actionEdges,jumpBuffer>0);
+    for(unsigned bit:{2u,4u,8u,64u})
+        if(!suppressActions&&(actionEdges&bit)&&!(motionEdges&bit))result(bit,"Deferred / conflicting locomotion input");
     // RB alone toggles perspective on a queued press. View and R3 no
     // longer toggle the camera; Menu+View retains its existing chord.
     loadView();
     unsigned viewEdges=actionEdges&32u;
-    if(viewEdges&&!suppressActions&&!(in.bits&256)&&!chord){
+    if(viewEdges&&!suppressActions&&!chord){
         thirdWanted=!thirdWanted;saveView();
         result(viewEdges,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");
         LOG("View button mask=%X target=%s",viewEdges,thirdWanted?"third person":"first person");
@@ -1332,13 +1350,24 @@ static void updated(void* p,const void* info){
     left=dead(left);look=dead(look);
     aimLeftHeld=aimLatched(in.lt,aimLeftHeld);
     aimRightHeld=aimLatched(in.rt,aimRightHeld);
+    // Resolve climbing before choosing stick ownership or applying grip.
+    // An already-climbing B press remains a wall jump, never a reattach.
+    if(motionEdges&8){
+        if(climb.on){endClimb();result(8,"CLIMB released");}
+        else{
+            Vec3 forward=get<Vec3>(head,"get_forward");forward.y=0;forward=normalized(forward);
+            if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,forward)){
+                sprint=false;sprintMoved=false;sprintNeutralTime=0;jumpBuffer=0;result(8,"CLIMB attached");
+            }else{result(8,"CLIMB refused / wall or API");LOG("Climb refused: no eligible nearby wall or physics API");}
+        }
+    }
     bool leftAim=aimLeftHeld&&!climb.on&&!suppressActions;
     bool rightAim=aimRightHeld&&!climb.on&&!suppressActions;
     if(debugEdges&128)result(128,"UNASSIGNED");
     if(debugEdges&512)result(512,chord?"MODE CHORD":"UNASSIGNED");
     if(debugEdges&64&&leftAim)result(64,"SPRINT refused / LEFT HAND AIM");
     if(!suppressActions){
-        if(actionEdges&4){
+        if(motionEdges&4){
             if(climb.on)result(4,"BLOCKED / CLIMBING");
             else if(setCrouch(p,cap,head,!crouch))result(4,crouch?"CROUCH / support unchanged":"STAND original pose restored");
             else result(4,"CROUCH / STAND refused; see log");
@@ -1369,7 +1398,7 @@ static void updated(void* p,const void* info){
     // L3 arms sprint on click (including a click shorter than a frame).
     // No need to keep the stick physically pressed while moving.
     if(leftAim||climb.on||suppressActions){sprint=false;sprintMoved=false;sprintNeutralTime=0;}
-    if((actionEdges&64)&&!suppressActions){
+    if(motionEdges&64){
         if(!leftAim&&!climb.on&&(!crouch||setCrouch(p,cap,head,false))){
             sprint=true;sprintMoved=false;sprintNeutralTime=0;result(64,"SPRINT armed");
         }else result(64,"SPRINT refused / AIM, CLIMB or CROUCH");
@@ -1387,14 +1416,8 @@ static void updated(void* p,const void* info){
     Vec3 f=get<Vec3>(head,"get_forward");f.y=0;float len=std::sqrt(f.x*f.x+f.z*f.z);
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
     auto v=get<Vec3>(body,"get_linearVelocity");
-    float speed=crouch?2.2f:sprint?7.5f:4.5f;
     bool jumped=false;
-    if(!suppressActions&&!menuMode&&(actionEdges&8)){
-        if(climb.on){endClimb();result(8,"CLIMB released");}
-        else if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,f)){sprint=false;sprintMoved=false;sprintNeutralTime=0;result(8,"CLIMB attached");}
-        else{result(8,"CLIMB refused / wall or API");LOG("Climb refused: no eligible nearby wall or physics API");}
-    }
-    if(climb.on&&!suppressActions&&(actionEdges&2)){
+    if(climb.on&&(motionEdges&2)){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
     }
     if(climb.on){
@@ -1410,11 +1433,12 @@ static void updated(void* p,const void* info){
         }
         v=get<Vec3>(body,"get_linearVelocity");
     }
+    float speed=crouch?2.2f:sprint?7.5f:4.5f;
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
     if(suppressActions||menuMode||climb.on)jumpBuffer=0;
-    else if(!jumped&&(actionEdges&2))jumpBuffer=.16f;
+    else if(!jumped&&(motionEdges&2))jumpBuffer=.16f;
     if(jumpBuffer>0&&!jumped){
         if(v.y<=.5f&&ground(p,body,cap)){
             jumpBuffer=0;
