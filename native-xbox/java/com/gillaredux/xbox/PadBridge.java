@@ -13,19 +13,27 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Color;
 import java.lang.ref.WeakReference;
+import android.util.SparseIntArray;
+import android.util.SparseArray;
+import java.util.Locale;
 
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static int buttons, hatBits;
+    private static final SparseIntArray keyStates=new SparseIntArray();
+    private static final SparseArray<float[]> motionStates=new SparseArray<>();
+    private static final SparseIntArray hats=new SparseIntArray();
+    private static int knownBits, motionDevice=-1, keyCount=0, motionCount=0;
+    private static final int L2=32768,R2=65536;
+    private static volatile String lastKey="none";
+    private static DiagnosticOverlay diagnostic;
     private static final int SHARE=1024, UP=2048, DOWN=4096, LEFT=8192, RIGHT=16384;
     private static WeakReference<Activity> activity = new WeakReference<>(null);
     private static MenuOverlay overlay;
     private static native void nativeUiInit();
-    private static int device = -1;
     private static InputManager manager;
-    private static native void nativeMotion(float x,float y,float rx,float ry,float lt,float rt);
-    private static native void nativeButtons(int bits);
+    private static native void nativeMotion(float x,float y,float rx,float ry,float lt,float rt,int axes);
+    private static native void nativeButtons(int bits,int known);
     private static native void nativeClear();
     private PadBridge() {}
     public static synchronized void init(Activity a) {
@@ -40,12 +48,33 @@ public final class PadBridge {
             if (manager != null) manager.registerInputDeviceListener(new InputManager.InputDeviceListener() {
                 public void onInputDeviceAdded(int id) {}
                 public void onInputDeviceChanged(int id) {}
-                public void onInputDeviceRemoved(int id) { if (id == device) clear(); }
+                public void onInputDeviceRemoved(int id) { removeDevice(id); }
             },null);
         }
     }
     public static synchronized void clear() {
-        buttons=0; hatBits=0; device=-1; if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
+        keyStates.clear();hats.clear();motionStates.clear();knownBits=0;motionDevice=-1;
+        if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
+    }
+    private static synchronized void removeDevice(int id) {
+        keyStates.delete(id); hats.delete(id); motionStates.remove(id);
+        if(keyStates.size()==0&&motionStates.size()==0){clear();return;}
+        if(motionDevice==id){motionDevice=motionStates.size()>0?motionStates.keyAt(0):-1;publishMotion();}
+        publishButtons();
+    }
+    private static int combined(SparseIntArray values){
+        int bits=0;for(int i=0;i<values.size();i++)bits|=values.valueAt(i);return bits;
+    }
+    private static void publishButtons(){
+        nativeButtons(combined(keyStates)|combined(hats),knownBits);
+        publishMotion();
+    }
+    private static void publishMotion(){
+        float[] a=motionStates.get(motionDevice);
+        int b=combined(keyStates);
+        if(a==null){nativeMotion(0,0,0,0,(b&L2)!=0?1:0,(b&R2)!=0?1:0,((knownBits&L2)!=0?4:0)|((knownBits&R2)!=0?8:0));return;}
+        nativeMotion(a[0],a[1],a[2],a[3],Math.max(a[4],(b&L2)!=0?1:0),Math.max(a[5],(b&R2)!=0?1:0),
+            (int)a[6]|((knownBits&L2)!=0?4:0)|((knownBits&R2)!=0?8:0));
     }
     private static boolean pad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD ||
@@ -65,22 +94,28 @@ public final class PadBridge {
     }
     public static synchronized boolean motion(MotionEvent e) {
         if(!loaded || !pad(e.getSource()) || e.getActionMasked()!=MotionEvent.ACTION_MOVE)return false;
-        if(device!=-1 && device!=e.getDeviceId())clear();
-        device=e.getDeviceId();
+        motionDevice=e.getDeviceId();motionCount++;
         int rx=has(e,MotionEvent.AXIS_Z)&&has(e,MotionEvent.AXIS_RZ)?MotionEvent.AXIS_Z:MotionEvent.AXIS_RX;
         int ry=rx==MotionEvent.AXIS_Z?MotionEvent.AXIS_RZ:MotionEvent.AXIS_RY;
-        nativeMotion(axis(e,MotionEvent.AXIS_X),-axis(e,MotionEvent.AXIS_Y),axis(e,rx),-axis(e,ry),
+        int flags=(has(e,MotionEvent.AXIS_X)&&has(e,MotionEvent.AXIS_Y)?1:0)|(has(e,rx)&&has(e,ry)?2:0)
+            |(has(e,MotionEvent.AXIS_LTRIGGER)||has(e,MotionEvent.AXIS_BRAKE)?4:0)
+            |(has(e,MotionEvent.AXIS_RTRIGGER)||has(e,MotionEvent.AXIS_GAS)?8:0);
+        motionStates.put(motionDevice,new float[]{axis(e,MotionEvent.AXIS_X),-axis(e,MotionEvent.AXIS_Y),axis(e,rx),-axis(e,ry),
             Math.max(axis(e,MotionEvent.AXIS_LTRIGGER),axis(e,MotionEvent.AXIS_BRAKE)),
-            Math.max(axis(e,MotionEvent.AXIS_RTRIGGER),axis(e,MotionEvent.AXIS_GAS)));
+            Math.max(axis(e,MotionEvent.AXIS_RTRIGGER),axis(e,MotionEvent.AXIS_GAS)),flags});
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
-        if(next!=hatBits){hatBits=next;nativeButtons(buttons|hatBits);}
+        if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownBits|=UP|DOWN|LEFT|RIGHT;hats.put(motionDevice,next);}
+        publishButtons();
         return false; // preserve Android/XR event delivery
     }
     public static synchronized boolean key(KeyEvent e) {
         if(!loaded)return false;
         InputDevice src=e.getDevice();
-        if(!pad(e.getSource())&&(src==null||!pad(src.getSources())))return false;
+        boolean controller=pad(e.getSource())||(src!=null&&pad(src.getSources()));
+        boolean standard=KeyEvent.isGamepadButton(e.getKeyCode());
+        if(!controller&&!standard)return false;
+        if(e.getAction()==KeyEvent.ACTION_DOWN&&e.getRepeatCount()==0){keyCount++;lastKey=KeyEvent.keyCodeToString(e.getKeyCode())+" scan="+e.getScanCode()+" id="+e.getDeviceId();}
         int bit;
         switch(e.getKeyCode()) {
             case KeyEvent.KEYCODE_BUTTON_A: bit=1;break;
@@ -89,6 +124,8 @@ public final class PadBridge {
             case KeyEvent.KEYCODE_BUTTON_Y: bit=8;break;
             case KeyEvent.KEYCODE_BUTTON_L1: bit=16;break;
             case KeyEvent.KEYCODE_BUTTON_R1: bit=32;break;
+            case KeyEvent.KEYCODE_BUTTON_L2: bit=L2;break;
+            case KeyEvent.KEYCODE_BUTTON_R2: bit=R2;break;
             case KeyEvent.KEYCODE_BUTTON_THUMBL: bit=64;break;
             case KeyEvent.KEYCODE_BUTTON_THUMBR: bit=128;break;
             case KeyEvent.KEYCODE_BUTTON_START: bit=256;break;
@@ -107,12 +144,11 @@ public final class PadBridge {
                     android.util.Log.i("GillaXbox","Unmapped pad key="+e.getKeyCode()+" scan="+e.getScanCode());
                 return false;
         }
-        if(device!=-1 && device!=e.getDeviceId())clear();
-        device=e.getDeviceId();
+        int id=e.getDeviceId(),buttons=keyStates.get(id,0);
         if(e.getAction()==KeyEvent.ACTION_DOWN)buttons|=bit;
         else if(e.getAction()==KeyEvent.ACTION_UP)buttons&=~bit;
         else return false;
-        nativeButtons(buttons|hatBits);
+        knownBits|=bit;keyStates.put(id,buttons);publishButtons();
         return false;
     }
     // Called from the Unity thread; Android draws only a noninteractive status overlay.
@@ -131,6 +167,27 @@ public final class PadBridge {
             overlay.x=x;overlay.y=y;overlay.w=w;overlay.h=h;
             overlay.setVisibility(View.VISIBLE);overlay.bringToFront();overlay.invalidate();
         });
+    }
+    // Read-only, low-frequency diagnostics; tap the small panel to hide it.
+    // A new activity recreates it. No input interception outside the panel.
+    public static void inputHud(String report) {
+        Activity a=activity.get();if(a==null)return;
+        a.runOnUiThread(()->{
+            if(a.isFinishing()||a.isDestroyed())return;
+            ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
+            if(diagnostic==null||diagnostic.getContext()!=a){
+                diagnostic=new DiagnosticOverlay(a);
+                FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.LEFT);
+                lp.topMargin=(int)(45*a.getResources().getDisplayMetrics().density);
+                root.addView(diagnostic,lp);
+            }
+            diagnostic.setText("Xbox input | Android keys="+keyCount+" motion="+motionCount+"\n"+lastKey+"\n"+report);
+        });
+    }
+    private static final class DiagnosticOverlay extends android.widget.TextView {
+        DiagnosticOverlay(Context c){super(c);setTextSize(10);setTextColor(Color.WHITE);
+            setBackgroundColor(0xB0000000);setPadding(7,3,7,3);
+            setOnClickListener(v->setVisibility(View.GONE));}
     }
     private static final class MenuOverlay extends View {
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);

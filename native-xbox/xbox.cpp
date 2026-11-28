@@ -13,47 +13,50 @@
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
+#include <cstdio>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
 struct Vec3 { float x=0,y=0,z=0; Vec3 operator+(Vec3 b)const{return{x+b.x,y+b.y,z+b.z};} Vec3 operator*(float f)const{return{x*f,y*f,z*f};} };
 struct Quat { float x=0,y=0,z=0,w=1; };
-struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0; bool present=false; };
+struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0; bool present=false; };
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
-static constexpr unsigned QueuedBits=MenuBits|4|8|16|32;
+static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|512;
+static unsigned pendingReleased=0;
 static unsigned pendingGripSelection=0;
 static unsigned pendingMenuEdges=0;
 static JavaVM* vm=nullptr;
 static jclass bridgeClass=nullptr;
-static jmethodID hudMethod=nullptr;
+static jmethodID hudMethod=nullptr,inputHudMethod=nullptr;
 static bool menuMode=false,menuBConsumed=false;
 static float menuScanClock=0;
 static int chosenId=0;
 
 static std::mutex lock;
-static unsigned takeMenuEdges(unsigned& selected){std::lock_guard<std::mutex> g(lock);auto e=pendingMenuEdges;pendingMenuEdges=0;selected=pendingGripSelection;pendingGripSelection=0;return e;}
+static Pad readFrame(unsigned& edges,unsigned& released,unsigned& selected){std::lock_guard<std::mutex> g(lock);edges=pendingMenuEdges;released=pendingReleased;selected=pendingGripSelection;pendingMenuEdges=pendingReleased=pendingGripSelection=0;return input;}
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotion(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt){
-    std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.present=true;
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotion(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes){
+    std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.axes=unsigned(axes);input.present=input.axes||input.known;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits){
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits,jint known){
     std::lock_guard<std::mutex> g(lock);
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
+    pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
     if(rising&16)pendingGripSelection=(unsigned(bits)&(64|128))>>6;
-    input.bits=bits;input.present=true;
+    input.bits=bits;input.known=known;input.present=input.axes||input.known;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
-    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;
+    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
     if(!bridgeClass)bridgeClass=(jclass)env->NewGlobalRef(cls);
-    if(bridgeClass)hudMethod=env->GetStaticMethodID(bridgeClass,"menuHud","(ZFFFF)V");
+    if(bridgeClass){hudMethod=env->GetStaticMethodID(bridgeClass,"menuHud","(ZFFFF)V");inputHudMethod=env->GetStaticMethodID(bridgeClass,"inputHud","(Ljava/lang/String;)V");}
     if(env->ExceptionCheck()){env->ExceptionClear();hudMethod=nullptr;}
 }
 static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
@@ -63,6 +66,16 @@ static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
         if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;attached=true;
     }
     if(env){env->CallStaticVoidMethod(bridgeClass,hudMethod,jboolean(enabled),x,y,w,h);
+        if(env->ExceptionCheck())env->ExceptionClear();}
+    if(attached)vm->DetachCurrentThread();
+}
+static void diagnostic(const char* report){
+    if(!vm||!bridgeClass||!inputHudMethod)return;
+    JNIEnv* env=nullptr;bool attached=false;
+    if(vm->GetEnv((void**)&env,JNI_VERSION_1_6)==JNI_EDETACHED){
+        if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;attached=true;
+    }
+    if(env){auto str=env->NewStringUTF(report);if(str){env->CallStaticVoidMethod(bridgeClass,inputHudMethod,str);env->DeleteLocalRef(str);}
         if(env->ExceptionCheck())env->ExceptionClear();}
     if(attached)vm->DetachCurrentThread();
 }
@@ -441,16 +454,17 @@ static Vec2 padStick(void* pad,const char* name){
 }
 static bool padL3(void* pad){return get<bool>(call(pad,"get_leftStickButton"),"get_isPressed");}
 // XR fallback: the same primary axis click used by Unity CommonUsages.
-static bool xrStickClick(int node){
+static bool xrFeature(int node,const char* featureName){
     if(!xrTrackingClass||!xrDevicesClass||!api.string_new)return false;
     void* args[]={&node};
     auto id=unbox<uint64_t>(invoke(method(xrTrackingClass,"GetDeviceIdAtXRNode",1),nullptr,args),UINT64_MAX);
     if(id==UINT64_MAX)return false;
-    auto usage=api.string_new("Primary2DAxisClick");
+    auto usage=api.string_new(featureName);
     bool down=false;
     void* feature[]={&id,usage,&down};
     return unbox<bool>(invoke(method(xrDevicesClass,"TryGetFeatureValue_bool",3),nullptr,feature))&&down;
 }
+static bool xrStickClick(int node){return xrFeature(node,"Primary2DAxisClick");}
 static bool padButton(void* pad,const char* name){return get<bool>(call(pad,name),"get_isPressed");}
 static float padTrigger(void* pad,const char* name){return clamp(unbox<float>(call(call(pad,name),"ReadValue")),0,1);}
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
@@ -474,7 +488,7 @@ static bool ground(void* body){
     // Large, aligned storage for the Unity 6 RaycastHit value type (no fixed field offsets).
     alignas(16) unsigned char hit[128]={};Vec3 down{0,-1,0};float distance=.14f;int ignore=1;
     void* a[]={&down,hit,&distance,&ignore};
-    return unbox<bool>(call(body,"SweepTest",4,a));
+    return sweepMethod&&unbox<bool>(invoke(sweepMethod,body,a));
 }
 // Remaining fraction of the stick input after the hand reaches a limit.
 // The camera receives only the overflow, including a partial boundary frame.
@@ -856,26 +870,40 @@ static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
     if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
-    Pad in=snapshot();unsigned gripSelection=0;unsigned menuEdges=takeMenuEdges(gripSelection);
+    unsigned gripSelection=0,menuEdges=0,released=0;
+    Pad in=readFrame(menuEdges,released,gripSelection);
+    unsigned nativeBits=in.bits,unityBits=0,xrBits=0;
     // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
-    if(padL3(gp)||(!in.present&&xrStickClick(4)))in.bits|=64;
-    if(padButton(gp,"get_rightStickButton")||(!in.present&&xrStickClick(5)))in.bits|=128;
-    if(padButton(gp,"get_rightShoulder"))in.bits|=32;
-    if(padButton(gp,"get_leftShoulder"))in.bits|=16;
-    in.lt=std::max(in.lt,padTrigger(gp,"get_leftTrigger"));
-    in.rt=std::max(in.rt,padTrigger(gp,"get_rightTrigger"));
-    if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))in.bits|=512;
-    if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))in.bits|=256;
+    if(padL3(gp))unityBits|=64;
+    if(padButton(gp,"get_rightStickButton"))unityBits|=128;
+    if(padButton(gp,"get_rightShoulder"))unityBits|=32;
+    if(padButton(gp,"get_leftShoulder"))unityBits|=16;
+    if(!(in.axes&4))in.lt=padTrigger(gp,"get_leftTrigger");
+    if(!(in.axes&8))in.rt=padTrigger(gp,"get_rightTrigger");
+    if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
+    if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
     auto dpad=call(gp,"get_dpad");
-    if(get<bool>(call(dpad,"get_up"),"get_isPressed"))in.bits|=UpBit;
-    if(get<bool>(call(dpad,"get_down"),"get_isPressed"))in.bits|=DownBit;
-    if(get<bool>(call(dpad,"get_left"),"get_isPressed"))in.bits|=LeftBit;
-    if(get<bool>(call(dpad,"get_right"),"get_isPressed"))in.bits|=RightBit;
-    if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))in.bits|=1;
-    if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))in.bits|=2;
-    if(padButton(gp,"get_buttonNorth"))in.bits|=8;
-    if(padButton(gp,"get_buttonWest"))in.bits|=4;
+    if(get<bool>(call(dpad,"get_up"),"get_isPressed"))unityBits|=UpBit;
+    if(get<bool>(call(dpad,"get_down"),"get_isPressed"))unityBits|=DownBit;
+    if(get<bool>(call(dpad,"get_left"),"get_isPressed"))unityBits|=LeftBit;
+    if(get<bool>(call(dpad,"get_right"),"get_isPressed"))unityBits|=RightBit;
+    if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))unityBits|=1;
+    if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))unityBits|=2;
+    if(padButton(gp,"get_buttonNorth"))unityBits|=8;
+    if(padButton(gp,"get_buttonWest"))unityBits|=4;
+    // Native observation is per control, never per entire controller.
+    // XR fallback is used only when neither Android nor a Unity Gamepad supplies that button.
+    if(!gp){
+        if(!(in.known&64)&&xrStickClick(4))xrBits|=64;
+        if(!(in.known&128)&&xrStickClick(5))xrBits|=128;
+        if(!(in.known&1)&&xrFeature(5,"PrimaryButton"))xrBits|=1;
+        if(!(in.known&2)&&xrFeature(5,"SecondaryButton"))xrBits|=2;
+        if(!(in.known&4)&&xrFeature(4,"PrimaryButton"))xrBits|=4;
+        if(!(in.known&8)&&xrFeature(4,"SecondaryButton"))xrBits|=8;
+        if(!(in.known&256)&&xrFeature(4,"MenuButton"))xrBits|=256;
+    }
+    in.bits=nativeBits|((unityBits|xrBits)&~in.known);
     unsigned actionEdges=menuEdges|(in.bits&~previous);
     menuEdges=actionEdges&MenuBits;
     if(!in.present&&!gp)closeMenu();
@@ -895,8 +923,16 @@ static void updated(void* p,const void* info){
     if(in.bits&256)viewArmed=false;
     if(!in.present&&nativeMode)stop(p);
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
-    Vec2 left=in.present?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
-    Vec2 look=in.present?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
+    Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
+    Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
+    static float reportClock=0;static unsigned lastReportBits=~0u;
+    reportClock+=dt;
+    if(reportClock>=.25f||lastReportBits!=in.bits){
+        reportClock=0;lastReportBits=in.bits;
+        char msg[320];std::snprintf(msg,sizeof(msg),"Native=%05X Unity=%05X XR=%05X merged=%05X edge=%05X\nL %.2f %.2f R %.2f %.2f LT %.2f RT %.2f\naxes=%X known=%05X active=%d sprint=%d",
+          nativeBits,unityBits,xrBits,in.bits,actionEdges,left.x,left.y,look.x,look.y,in.lt,in.rt,in.axes,in.known,active,sprint);
+        diagnostic(msg);
+    }
     // Engage the fallback with either stick, stick click or sprint button.
     if(!in.present){
         if(mag(left)>.45f||mag(look)>.45f)bridgeTime+=dt;else bridgeTime=0;
@@ -921,17 +957,16 @@ static void updated(void* p,const void* info){
     }
     if(!active||chord){previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
-    auto edge=[&](unsigned bit){return (in.bits&bit)&&!(previous&bit);};
     // Toggle on release of a standalone View press so Menu+View never toggles perspective.
     loadView();
-    if(edge(512)&&!(in.bits&256))viewArmed=true;
-    if(!(in.bits&512)&&(previous&512)){
+    if((actionEdges&512)&&!(in.bits&256))viewArmed=true;
+    if(!(in.bits&512)&&((previous|released)&512)){
         if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();LOG("View: %s",thirdWanted?"third person":"first person");}
         viewArmed=false;
     }
     // L3/R3 are held modifiers. Each stick controls its own hand while
     // pressed, then resumes movement/camera immediately when released.
-    static bool sprintMoved=false;
+    static bool sprintMoved=false;static float neutralTime=0;
     left=dead(left);look=dead(look);
     bool leftAim=(in.bits&64)!=0,rightAim=(in.bits&128)!=0;
     if(!suppressActions){
@@ -956,11 +991,11 @@ static void updated(void* p,const void* info){
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
     // RB arms sprint; returning the movement stick to neutral after
     // actually moving disarms it. RB is no longer a grip button.
-    if((actionEdges&32)&&!climb.on&&!suppressActions){if(!crouch||setCrouch(p,cap,head,false)){sprint=true;sprintMoved=false;}}
+    if((actionEdges&32)&&!climb.on&&!suppressActions){if(!crouch||setCrouch(p,cap,head,false)){sprint=true;sprintMoved=false;neutralTime=0;}}
     if(sprint){
-        if(mag(walking)>.001f)sprintMoved=true;
-        else if(sprintMoved&&mag(left)<.001f){sprint=false;sprintMoved=false;}
-    }else sprintMoved=false;
+        if(mag(walking)>.001f){sprintMoved=true;neutralTime=0;}
+        else if(sprintMoved&&mag(left)<.001f){neutralTime+=dt;if(neutralTime>=.12f){sprint=false;sprintMoved=false;neutralTime=0;}}
+    }else{sprintMoved=false;neutralTime=0;}
     if(std::abs(camera.x)>.001f){
         float turn=camera.x*YawRate*dt;
         void* a[]={&turn};call(p,"Turn",1,a);
@@ -993,7 +1028,7 @@ static void updated(void* p,const void* info){
         v=get<Vec3>(body,"get_linearVelocity");
     }
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
-    float step=clamp(dt*35.f,0,1);
+    float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
     if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)&&ground(body)&&(!crouch||setCrouch(p,cap,head,false)))v.y=6.26f;
     set(body,"set_linearVelocity",v);
@@ -1016,7 +1051,7 @@ static void posed(void* p,const void* info){
             bool right=node==5;
             auto target=field<void*>(localPlayer,right?"rightHandTransform":"leftHandTransform");
             auto follower=field<void*>(localPlayer,right?"rightHandFollower":"leftHandFollower");
-            if(head&&(tr==target||tr==follower)){hand(localPlayer,right,head);return;}
+            if(head&&(tr==target||tr==follower)){return;}
         }
     }
     bool ownHead=active&&p&&localPlayer&&field<int>(p,"node",-1)==3&&
@@ -1025,11 +1060,14 @@ static void posed(void* p,const void* info){
     origPose(p,info);
     if(active&&p&&field<int>(p,"node",-1)==3){
         auto head=transform(p);
+        auto playerHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
+        if(head!=playerHead)return;
         applyPitch(head);
         applyHeadDrop();
         auto localHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
-        if(localHead){hand(localPlayer,false,localHead);hand(localPlayer,true,localHead);}
-        if(thirdCam)renderView(head,0,false);
+        // Hand collision and positioning run once per Player.Update only.
+        // Rendering callbacks must not repeat physics queries.
+        if(thirdCam&&localHead&&head==localHead)renderView(head,0,false);
     }
 }
 static bool pressed(const void* info){
