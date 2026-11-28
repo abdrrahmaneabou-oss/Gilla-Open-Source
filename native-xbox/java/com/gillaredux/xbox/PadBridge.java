@@ -47,8 +47,25 @@ public final class PadBridge {
     }};
     private static DiagnosticOverlay diagnostic;
     private static final int SHARE=1024, UP=2048, DOWN=4096, LEFT=8192, RIGHT=16384;
-    private static WeakReference<Activity> activity = new WeakReference<>(null);
+    private static volatile WeakReference<Activity> activity = new WeakReference<>(null);
     private static MenuOverlay overlay;
+    // Keep only the most recent menu HUD state while the Android UI is busy.
+    private static final Object menuLock=new Object();
+    private static boolean menuPosted,menuEnabled;
+    private static float menuX,menuY,menuW,menuH;
+    private static final Runnable menuUpdate=()->{
+        final boolean enabled;final float x,y,w,h;final Activity a;
+        synchronized(menuLock){
+            menuPosted=false;enabled=menuEnabled;x=menuX;y=menuY;w=menuW;h=menuH;a=activity.get();
+        }
+        if(a==null||a.isFinishing()||a.isDestroyed()||activity.get()!=a)return;
+        if(!enabled){if(overlay!=null&&overlay.getContext()==a)overlay.setVisibility(View.GONE);return;}
+        ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
+        if(overlay==null||overlay.getContext()!=a){overlay=new MenuOverlay(a);root.addView(overlay,new ViewGroup.LayoutParams(-1,-1));}
+        overlay.x=x;overlay.y=y;overlay.w=w;overlay.h=h;
+        if(overlay.getVisibility()!=View.VISIBLE)overlay.setVisibility(View.VISIBLE);
+        overlay.invalidate();
+    };
     private static native void nativeUiInit();
     private static InputManager manager;
     private static native void nativeState(float x,float y,float rx,float ry,float lt,float rt,int axes,int bits,int known,int sequence,int rawBit,boolean modeChord);
@@ -59,7 +76,12 @@ public final class PadBridge {
             try { System.loadLibrary("XboxControl"); loaded = true; }
             catch (Throwable e) { android.util.Log.e("GillaXbox","Native load failed",e); return; }
         }
-        activity = new WeakReference<>(a);
+        if(activity.get()!=a){
+            // Static views otherwise retain a destroyed Activity and stale held input.
+            overlay=null;diagnostic=null;
+            activity = new WeakReference<>(a);
+            clear();
+        }
         nativeUiInit();
         lastEngineReport=0;engineReport="Engine: waiting for Unity update";
         uiHandler.removeCallbacks(watchdog); // diagnostic panel intentionally disabled
@@ -76,7 +98,7 @@ public final class PadBridge {
             manager = (InputManager)a.getSystemService(Context.INPUT_SERVICE);
             if (manager != null) manager.registerInputDeviceListener(new InputManager.InputDeviceListener() {
                 public void onInputDeviceAdded(int id) {}
-                public void onInputDeviceChanged(int id) {}
+                public void onInputDeviceChanged(int id) { removeDevice(id); }
                 public void onInputDeviceRemoved(int id) { removeDevice(id); }
             },null);
         }
@@ -86,6 +108,8 @@ public final class PadBridge {
         sentValid=false;if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
     }
     private static synchronized void removeDevice(int id) {
+        // Unrelated device changes (keyboard/touchscreen) must not reset the pad.
+        if(keyStates.indexOfKey(id)<0&&hats.indexOfKey(id)<0&&motionStates.indexOfKey(id)<0&&knownKeys.indexOfKey(id)<0&&analogSeen.indexOfKey(id)<0)return;
         keyStates.delete(id); hats.delete(id); motionStates.remove(id);knownKeys.delete(id);analogSeen.delete(id);
         if(keyStates.size()==0&&motionStates.size()==0){clear();return;}
         // Never resurrect a disconnected device's replacement from an old sample.
@@ -298,20 +322,12 @@ public final class PadBridge {
     }
     // Called from the Unity thread; Android draws only a noninteractive status overlay.
     public static void menuHud(boolean enabled,float x,float y,float w,float h) {
-        Activity a=activity.get();
-        if(a==null)return;
-        a.runOnUiThread(() -> {
-            if(a.isFinishing()||a.isDestroyed())return;
-            if(!enabled){if(overlay!=null){overlay.setVisibility(View.GONE);}return;}
-            ViewGroup root=a.findViewById(android.R.id.content);
-            if(root==null)return;
-            if(overlay==null||overlay.getContext()!=a){
-                overlay=new MenuOverlay(a);
-                root.addView(overlay,new ViewGroup.LayoutParams(-1,-1));
-            }
-            overlay.x=x;overlay.y=y;overlay.w=w;overlay.h=h;
-            overlay.setVisibility(View.VISIBLE);overlay.bringToFront();overlay.invalidate();
-        });
+        synchronized(menuLock){
+            menuEnabled=enabled;menuX=x;menuY=y;menuW=w;menuH=h;
+            if(menuPosted)return;
+            menuPosted=true;
+            if(!uiHandler.post(menuUpdate))menuPosted=false;
+        }
     }
     // Read-only, low-frequency diagnostics; tap the small panel to hide it.
     // A new activity recreates it. No input interception outside the panel.
@@ -348,7 +364,7 @@ public final class PadBridge {
                 reportPosted=false;report=engineReport;seq=engineSequence;raw=rawBit;
                 count=keyCount;motion=motionCount;key=lastKey;name=lastRawName;last=lastEngineReport;
             }
-            if(a.isFinishing()||a.isDestroyed())return;
+            if(a.isFinishing()||a.isDestroyed()||activity.get()!=a)return;
             ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
             if(diagnostic==null||diagnostic.getContext()!=a){
                 diagnostic=new DiagnosticOverlay(a);
