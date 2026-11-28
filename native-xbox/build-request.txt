@@ -1,2 +1,2 @@
-Build CONTROL 17 — four cleanup rounds through 38f6a7e; full APK plus verified XDelta; no gameplay mapping changes
-Delta base run: 46189816856
+Correct XDelta base to latest previous APK (build #29); unchanged gameplay source after four cleanup rounds
+Delta base run: 46191919927
