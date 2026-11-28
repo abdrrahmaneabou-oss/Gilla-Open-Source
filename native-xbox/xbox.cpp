@@ -186,9 +186,7 @@ static constexpr float HandYawRate=115.f,HandPitchRate=100.f;
 static constexpr float Rad=.017453292519943295f;
 static bool aimLeftHeld=false,aimRightHeld=false,sprintMoved=false;
 static float sprintNeutralTime=0;
-struct HandPoseCache {void* target=nullptr;void* follower=nullptr;Vec3 targetLocal{},followerLocal{};Quat targetRot{},followerRot{};bool valid=false;};
-static HandPoseCache handPose[2];
-static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};handPose[0]=HandPoseCache{};handPose[1]=HandPoseCache{};aimLeftHeld=aimRightHeld=sprintMoved=false;sprintNeutralTime=0;}
+static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};aimLeftHeld=aimRightHeld=sprintMoved=false;sprintNeutralTime=0;}
 static void* lookRotation=nullptr;
 static void* climbRay=nullptr;
 static void* hitClass=nullptr;
@@ -214,11 +212,10 @@ static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
 static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
-static Frame origKillFreeze=nullptr,origKillLate=nullptr,origKillFixed=nullptr,origAvatarLate=nullptr;
+static Frame origKillFreeze=nullptr,origKillLate=nullptr,origKillFixed=nullptr;
 static bool fixedMotionHooked=false;
 static Vec3 fixedWish{};
 static bool fixedWishReady=false;
-static void* avatarDriverClass=nullptr;
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -647,12 +644,26 @@ static bool fractionalTrigger(float v){return v>.001f&&v<.999f;}
 // Native pressure is preferred once demonstrated analog. Otherwise use
 // the Unity control if it has demonstrated analog travel. Preserve zero
 // release from the chosen source, not a max of competing signals.
-static float resolveTrigger(float androidValue,bool androidValid,bool androidProven,
-                            float unityValue,bool unityProven,bool& useUnity){
-    bool unityValid=finite(unityValue)&&unityValue>=0.f;
-    useUnity=unityValid&&(!androidValid||(!androidProven&&unityProven));
-    return clamp(useUnity?unityValue:androidValid?androidValue:0.f,0,1);
-}
+struct PressureChannel {
+    int source=0;float value=0,pending=0;bool waiting=false;MonoClock::time_point since{};
+    float update(float androidValue,bool androidProven,float unityValue,bool unityProven,MonoClock::time_point now){
+        if(!source){
+            if(androidProven)source=1;
+            else if(unityProven)source=2;
+        }
+        if(source==2&&androidProven&&value<=.001f){source=1;waiting=false;}
+        float next=source==1?(androidProven?androidValue:-1.f):source==2?unityValue:-1.f;
+        if(!finite(next)||next<0)return value;
+        next=clamp(next,0,1);
+        // Intermediate values pass immediately. Only abrupt endpoint
+        // excursions need a short stable sample; no invented pressure.
+        bool abrupt=std::abs(next-value)>.65f&&(next<=.001f||next>=.999f);
+        if(!abrupt){waiting=false;value=next;return value;}
+        if(!waiting||std::abs(next-pending)>.001f){waiting=true;pending=next;since=now;return value;}
+        if(now-since>=std::chrono::milliseconds(45)){value=next;waiting=false;}
+        return value;
+    }
+};
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
 // Only explicit semantic control names are assigned Xbox actions. Generic
 // numbered buttons/trigger are not guessed, since layouts vary by vendor.
@@ -798,7 +809,7 @@ static void extendFloorSupport(void* p,void* cap,void* head){
     }
     float supportBottom=bounds.center.y-bounds.extents.y;
     float extension=clamp(supportBottom-waist+FloorClearance,0.f,std::min(.40f,torsoHeight*.60f));
-    if(extension<.005f){LOG("FLOOR support already low enough: support=%.3f waist=%.3f measured=%d",supportBottom,waist,measured);return;}
+    if(extension<.005f){floorSupport={cap,height,height,center,center};LOG("FLOOR support already low enough: support=%.3f waist=%.3f measured=%d",supportBottom,waist,measured);return;}
     Vec3 delta{0,-extension,0};void* args[]={&delta};
     auto local=call(tr,"InverseTransformVector",1,args);if(!local)return;
     Vec3 localDelta=unbox<Vec3>(local);if(!validVelocity(localDelta))return;
@@ -1335,45 +1346,6 @@ static void hand(void* p,bool right,void* head,const HandBasis& basis){
     if(method(api.object_get_class(p),"FollowerToHand",2)){
         void* a[]={follower,&target};call(p,"FollowerToHand",2,a);
     }else set(follower,"set_position",target);
-    auto& cache=handPose[right?1:0];
-    cache={t,follower,get<Vec3>(t,"get_localPosition"),get<Vec3>(follower,"get_localPosition"),
-           get<Quat>(t,"get_localRotation"),get<Quat>(follower,"get_localRotation"),true};
-}
-// Apply only the pose already validated by the original hand collision
-// query. Never rerun physics casts from a rendering callback.
-static void restoreHandPose(){
-    if(!active||scriptedSuspended||scopedCamera||!alive(localPlayer))return;
-    static unsigned conflicts=0;static auto last=MonoClock::now();
-    for(int i=0;i<2;i++){
-        const auto& q=handPose[i];if(!q.valid)continue;
-        auto t=field<void*>(localPlayer,i?"rightHandTransform":"leftHandTransform");
-        auto f=field<void*>(localPlayer,i?"rightHandFollower":"leftHandFollower");
-        if(t!=q.target||f!=q.follower||!alive(t)||!alive(f)||
-           field<bool>(localPlayer,i?"rightHandDisabled":"leftHandDisabled"))continue;
-        auto repair=[&](void* tr,Vec3 pos,Quat rot){
-            if(length(get<Vec3>(tr,"get_localPosition")+pos*(-1.f))>.002f){
-                ++conflicts;set(tr,"set_localPosition",pos);set(tr,"set_localRotation",rot);
-            }
-        };
-        repair(t,q.targetLocal,q.targetRot);repair(f,q.followerLocal,q.followerRot);
-    }
-    auto now=MonoClock::now();
-    if(now-last>=std::chrono::seconds(1)){
-        if(conflicts)LOG("HAND_POSE competing writes corrected=%u",conflicts);
-        conflicts=0;last=now;
-    }
-}
-static bool belongsTo(void* tr,void* root){
-    for(int i=0;i<24&&alive(tr);i++,tr=call(tr,"get_parent"))if(tr==root)return true;
-    return false;
-}
-static void avatarLate(void* driver,const void* info){
-    if(active&&!scriptedSuspended&&alive(localPlayer)&&alive(driver)){
-        auto head=transform(field<void*>(localPlayer,"headCollider"));
-        auto driverHead=field<void*>(driver,"headTarget");
-        if(alive(head)&&driverHead==head)restoreHandPose();
-    }
-    origAvatarLate(driver,info);
 }
 // Native walking replaces Player.Update, so its private VR pose history
 // otherwise becomes increasingly distant from the real rig. Turn() uses
@@ -1462,29 +1434,33 @@ static void updated(void* p,const void* info){
     // The proof persists through release but resets on source/lifecycle change.
     static void* pressureDevice=nullptr;
     static unsigned pressureReset=0,unityPressureProof=0;
+    static PressureChannel pressure[2];
     void* pressureSource=gp?gp:joy.device;
-    if(pressureSource!=pressureDevice||reset!=pressureReset){
-        pressureDevice=pressureSource;pressureReset=reset;unityPressureProof=0;
+    if(reset!=pressureReset){
+        pressureReset=reset;pressure[0]={};pressure[1]={};unityPressureProof=0;
     }
-    float unityLT=(in.axes&16)?-1.f:gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
-    float unityRT=(in.axes&32)?-1.f:gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
+    if(pressureSource!=pressureDevice){
+        pressureDevice=pressureSource;unityPressureProof=0;
+        for(auto& channel:pressure)if(channel.source==2)channel={};
+    }
+    // Read the Unity control only when Android has no proven channel or
+    // Unity is still the selected owner. Android wins at a neutral boundary.
+    float unityLT=((in.axes&16)&&pressure[0].source!=2)?-1.f:gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
+    float unityRT=((in.axes&32)&&pressure[1].source!=2)?-1.f:gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
     if(fractionalTrigger(unityLT))unityPressureProof|=1;
     if(fractionalTrigger(unityRT))unityPressureProof|=2;
-    bool useUnityLT=false,useUnityRT=false;
-    float androidLT=in.lt,androidRT=in.rt;
-    in.lt=resolveTrigger(in.lt,bool(in.axes&4),bool(in.axes&16),unityLT,bool(unityPressureProof&1),useUnityLT);
-    in.rt=resolveTrigger(in.rt,bool(in.axes&8),bool(in.axes&32),unityRT,bool(unityPressureProof&2),useUnityRT);
-    static auto pressureLog=MonoClock::now();static unsigned pressureFlips=0;static float previousLT=0,previousRT=0;
-    if(std::abs(in.lt-previousLT)>.8f||std::abs(in.rt-previousRT)>.8f)++pressureFlips;
-    previousLT=in.lt;previousRT=in.rt;
-    if(MonoClock::now()-pressureLog>=std::chrono::milliseconds(500)){
-        if(in.lt>0||in.rt>0||pressureFlips)LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f source=%c/%c flags=%x proof=%x jumps=%u",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,useUnityLT?'U':'A',useUnityRT?'U':'A',in.axes,unityPressureProof,pressureFlips);
-        pressureFlips=0;pressureLog=MonoClock::now();
+    float androidLT=in.lt,androidRT=in.rt;auto pressureNow=MonoClock::now();
+    in.lt=pressure[0].update(in.lt,(in.axes&20)==20,unityLT,bool(unityPressureProof&1),pressureNow);
+    in.rt=pressure[1].update(in.rt,(in.axes&40)==40,unityRT,bool(unityPressureProof&2),pressureNow);
+    bool useUnityLT=pressure[0].source==2,useUnityRT=pressure[1].source==2;
+    if(useUnityLT||pressure[0].waiting)gripSelection&=~4u;
+    if(useUnityRT||pressure[1].waiting)gripSelection&=~8u;
+    static auto pressureLog=MonoClock::now();
+    if(pressureNow-pressureLog>=std::chrono::milliseconds(750)){
+        if(in.lt>0||in.rt>0||androidLT>0||androidRT>0||unityLT>0||unityRT>0)
+            LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f owners=%d/%d flags=%x",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,pressure[0].source,pressure[1].source,in.axes);
+        pressureLog=pressureNow;
     }
-    // A-down native grip snapshots must not override the actual selected
-    // analog source if Unity supplied the pressure for that hand.
-    if(useUnityLT)gripSelection&=~4u;
-    if(useUnityRT)gripSelection&=~8u;
     if(!(in.known&512)&&get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
     if(!(in.known&256)&&get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
     auto dpad=((in.known&(UpBit|DownBit|LeftBit|RightBit))!=(UpBit|DownBit|LeftBit|RightBit))?call(gp,"get_dpad"):nullptr;
@@ -1902,14 +1878,14 @@ static void killFixed(void* k,const void* info){
     Vec3 delta{fixedWish.x-v.x,0,fixedWish.z-v.z};
     float n=length(delta),maxStep=60.f*dt;
     if(n>maxStep&&n>.0001f)delta=delta*(maxStep/n);
-    v.x+=delta.x;v.z+=delta.z;
-    writeVelocity(body,v);
+    if(length(delta)>.001f){v.x+=delta.x;v.z+=delta.z;writeVelocity(body,v);}
 }
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // TrackedPose also runs onBeforeRender. Do not let XR tracking overwrite
 // the local controller-driven hand targets; unrelated objects and inactive
 // VR retain the original behavior.
 static void posed(void* p,const void* info){
+    if(scopedCamera&&active)return; // render scope must never feed back into tracked poses
     if(active&&p&&localPlayer){
         auto tr=transform(p);
         int node=field<int>(p,"node",-1);
@@ -1918,13 +1894,7 @@ static void posed(void* p,const void* info){
             bool right=node==5;
             auto target=field<void*>(localPlayer,right?"rightHandTransform":"leftHandTransform");
             auto follower=field<void*>(localPlayer,right?"rightHandFollower":"leftHandFollower");
-            auto root=transform(localPlayer);
-            // A TrackedPose can live on a parent or child of the actual
-            // hand target. Restrict suppression to the local hand branch.
-            if(head&&alive(root)&&tr!=root&&tr!=head&&belongsTo(tr,root)&&
-               !belongsTo(head,tr)&&
-               (tr==target||tr==follower||belongsTo(target,tr)||belongsTo(follower,tr)||
-                belongsTo(tr,target)||belongsTo(tr,follower)))return;
+            if(head&&(tr==target||tr==follower)){return;}
         }
     }
     bool ownHead=active&&p&&localPlayer&&field<int>(p,"node",-1)==3&&
@@ -1942,7 +1912,6 @@ static void posed(void* p,const void* info){
         // Rendering callbacks must not repeat physics queries.
         // Camera offset now belongs exclusively to the actual URP render scope.
         (void)localHead;
-        restoreHandPose();
     }
 }
 static bool pressed(const void* info){
@@ -2072,7 +2041,6 @@ static void install(){
         freecamClass=klass("","GillaFreecam");
         killcamClass=klass("","KillCam");
         monsterPlayerClass=klass("","MonsterPlayer");
-        avatarDriverClass=klass("","ApeAvatarDriver");
         skinnedRendererClass=klass("UnityEngine","SkinnedMeshRenderer");
         childRenderersMethod=exact(gameObjectClass,"GetComponentsInChildren",{"System.Type","System.Boolean"});
         findMenuObjects=exact(objectClass,"FindObjectsByType",{"System.Type","UnityEngine.FindObjectsSortMode"});
@@ -2106,7 +2074,6 @@ static void install(){
             hook(killcamClass,"Freeze",0,killFreeze,&origKillFreeze);
             hook(killcamClass,"LateUpdate",0,killLate,&origKillLate);
             fixedMotionHooked=hook(killcamClass,"FixedUpdate",0,killFixed,&origKillFixed);
-            hook(avatarDriverClass,"LateUpdate",0,avatarLate,&origAvatarLate);
         }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;

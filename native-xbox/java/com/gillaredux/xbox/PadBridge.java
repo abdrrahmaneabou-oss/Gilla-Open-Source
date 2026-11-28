@@ -28,6 +28,8 @@ public final class PadBridge {
     private static final int[] axisDevices={-1,-1,-1,-1};
     // Evidence per device: left primary/alias, right primary/alias.
     private static final SparseIntArray analogSeen=new SparseIntArray();
+    private static final int[] triggerSources={0,0};
+    private static final int[] triggerAxes={-1,-1};
     private static volatile int keyCount=0,motionCount=0;
     private static long lastPressureLog=0;
     private static final int L2=32768,R2=65536;
@@ -80,7 +82,7 @@ public final class PadBridge {
         }
     }
     public static synchronized void clear() {
-        keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();analogSeen.clear();java.util.Arrays.fill(axisDevices,-1);
+        keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();analogSeen.clear();java.util.Arrays.fill(axisDevices,-1);java.util.Arrays.fill(triggerSources,0);java.util.Arrays.fill(triggerAxes,-1);
         sentValid=false;if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
     }
     private static synchronized void removeDevice(int id) {
@@ -88,7 +90,7 @@ public final class PadBridge {
         if(keyStates.size()==0&&motionStates.size()==0){clear();return;}
         // Never resurrect a disconnected device's replacement from an old sample.
         // The next live event acquires the channel.
-        for(int i=0;i<4;i++)if(axisDevices[i]==id)axisDevices[i]=-1;
+        for(int i=0;i<4;i++)if(axisDevices[i]==id){axisDevices[i]=-1;if(i>=2){triggerSources[i-2]=0;triggerAxes[i-2]=-1;}}
         sentValid=false;
         publishButtons();
     }
@@ -105,8 +107,8 @@ public final class PadBridge {
         // A key-down is not a measurement of trigger travel. Only motion
         // samples own trigger channels; key events remain in bits/known.
         int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null?4:0)|(rt!=null?8:0);
-        if(lt!=null&&(analogSeen.get(axisDevices[2])&3)!=0)flags|=16;
-        if(rt!=null&&(analogSeen.get(axisDevices[3])&12)!=0)flags|=32;
+        if(lt!=null&&triggerAxes[0]>=0)flags|=16;
+        if(rt!=null&&triggerAxes[1]>=0)flags|=32;
         float x=l==null?0:l[0],y=l==null?0:l[1],rx=r==null?0:r[2],ry=r==null?0:r[3];
         float left=lt==null?0:lt[4],right=rt==null?0:rt[5];
         int bits=b|combined(hats);
@@ -130,6 +132,27 @@ public final class PadBridge {
         if(primary>=0&&((evidence&1)!=0||alias<0||(evidence&2)==0))return primary;
         if(alias>=0)return alias;
         return -1f;
+    }
+    // A proven physical axis remains authoritative through release. No
+    // binary source or unrelated MotionEvent may replace it.
+    static boolean acceptTriggerSource(int owner,int source,int lockedAxis,int candidate,int candidateSource){
+        return owner==candidate&&source==candidateSource&&lockedAxis>=0;
+    }
+    private static void captureTrigger(int hand,int device,int source,float primary,float alias,float[] sample){
+        int slot=hand+2,index=hand+4;
+        int owner=axisDevices[slot],axis=triggerAxes[hand];
+        if(acceptTriggerSource(owner,triggerSources[hand],axis,device,source)){
+            float v=axis==0?primary:alias;
+            if(v>=0)sample[index]=v; // absent axis is not release
+            return;
+        }
+        if(axis>=0)return; // locked until controller removal or activity clear
+        // Require real fractional travel, not a digital 0/1 endpoint.
+        int selected=fractionalTrigger(primary)?0:fractionalTrigger(alias)?1:-1;
+        if(selected<0)return;
+        triggerAxes[hand]=selected;triggerSources[hand]=source;axisDevices[slot]=device;
+        sample[index]=selected==0?primary:alias;
+        android.util.Log.i("GillaXbox","TRIGGER_LOCK hand="+hand+" device="+device+" source="+source+" axis="+selected);
     }
     static int chooseAxisOwner(int owner,int candidate,boolean valid,float oldLevel,float newLevel){
         if(!valid)return owner==candidate?-1:owner;
@@ -194,28 +217,18 @@ public final class PadBridge {
         // a release of axes that are absent from that source.
         if((flags&1)!=0){sample[0]=axis(e,MotionEvent.AXIS_X);sample[1]=-axis(e,MotionEvent.AXIS_Y);}
         if((flags&2)!=0){sample[2]=axis(e,rx);sample[3]=-axis(e,ry);}
-        if((flags&4)!=0)sample[4]=leftPressure;
-        if((flags&8)!=0)sample[5]=rightPressure;
+        captureTrigger(0,motionDevice,e.getSource(),lp,la,sample);
+        captureTrigger(1,motionDevice,e.getSource(),rp,ra,sample);
         sample[6]=((int)sample[6])|flags;
-        for(int i=0;i<4;i++){
-            int owner=axisDevices[i];
-            // Prefer a live trigger source with demonstrated fractional travel
-            // over an unproven/binary source, even if that source is stuck at 1.
-            int proofMask=i==2?3:i==3?12:0;
-            boolean valid=(flags&(1<<i))!=0;
-            if(!valid)continue; // missing channel is not an explicit zero
-            if(valid&&proofMask!=0&&(seen&proofMask)!=0&&(analogSeen.get(owner)&proofMask)==0)
-                axisDevices[i]=motionDevice;
-            else if(valid&&proofMask!=0&&owner>=0&&owner!=motionDevice&&(analogSeen.get(owner)&proofMask)!=0){
-                // Lock a proven trigger to its device until removal or clear.
-                // Multiple virtual devices can mirror the same physical control.
-            }else axisDevices[i]=chooseAxisOwner(owner,motionDevice,valid,level(motionStates.get(owner),i),level(sample,i));
+        for(int i=0;i<2;i++){
+            int owner=axisDevices[i];boolean valid=(flags&(1<<i))!=0;
+            if(valid)axisDevices[i]=chooseAxisOwner(owner,motionDevice,true,level(motionStates.get(owner),i),level(sample,i));
         }
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
         if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
         long now=android.os.SystemClock.elapsedRealtime();
-        if(now-lastPressureLog>=250&&(leftPressure>0||rightPressure>0||sample[4]>0||sample[5]>0||Math.abs(sample[1])>.1f)){
+        if(now-lastPressureLog>=500&&(leftPressure>0||rightPressure>0||sample[4]>0||sample[5]>0||Math.abs(sample[1])>.1f)){
             lastPressureLog=now;
             android.util.Log.i("GillaXbox",String.format(Locale.US,"PRESSURE_ANDROID device=%d source=%x L=(%.3f,%.3f)->%.3f R=(%.3f,%.3f)->%.3f proof=%x owners=%d/%d stick=%.3f/%.3f flags=%x",motionDevice,e.getSource(),lp,la,leftPressure,rp,ra,rightPressure,seen,axisDevices[2],axisDevices[3],sample[0],sample[1],flags));
         }

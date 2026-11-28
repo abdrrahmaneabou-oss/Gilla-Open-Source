@@ -11,7 +11,7 @@ def method(signature):
     while depth:
         depth+=(java[pos]=="{")-(java[pos]=="}"); pos+=1
     return java[start:pos]
-methods=method("static boolean fractionalTrigger(")+ "\n"+method("static float selectTriggerAxis(")+"\n"+method("static int chooseAxisOwner(")
+methods=method("static boolean fractionalTrigger(")+ "\n"+method("static float selectTriggerAxis(")+"\n"+method("static boolean acceptTriggerSource(")+"\n"+method("static int chooseAxisOwner(")
 source="public class Test {\n"+methods+"""
 static void check(boolean condition){if(!condition)throw new AssertionError();}
 public static void main(String[] args){
@@ -35,6 +35,10 @@ public static void main(String[] args){
         check(selectTriggerAxis(1f,v,2)==v);
     }
     check(fractionalTrigger(.25f)&&!fractionalTrigger(0)&&!fractionalTrigger(1));
+    check(acceptTriggerSource(7,0x1000010,0,7,0x1000010));
+    check(!acceptTriggerSource(7,0x1000010,0,8,0x1000010));
+    check(!acceptTriggerSource(7,0x1000010,0,7,0x401));
+    check(!acceptTriggerSource(7,0x1000010,-1,7,0x1000010));
     int owner=7;
     for(int i=0;i<100000;i++){
         owner=chooseAxisOwner(owner,8,true,1,0);
