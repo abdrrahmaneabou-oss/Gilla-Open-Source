@@ -22,6 +22,7 @@ struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0; bool present=fa
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
+static constexpr unsigned QueuedBits=MenuBits|8|32;
 static unsigned pendingMenuEdges=0;
 static JavaVM* vm=nullptr;
 static jclass bridgeClass=nullptr;
@@ -39,7 +40,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotio
     std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits){
-    std::lock_guard<std::mutex> g(lock);pendingMenuEdges|=(unsigned(bits)&~input.bits)&MenuBits;input.bits=bits;input.present=true;
+    std::lock_guard<std::mutex> g(lock);pendingMenuEdges|=(unsigned(bits)&~input.bits)&QueuedBits;input.bits=bits;input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
     std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;
@@ -79,6 +80,7 @@ struct Api {
     void(*field_static_get_value)(void*,void*);
     void*(*string_new)(const char*);
     void*(*object_new)(void*);
+    void*(*value_box)(void*,void*);
     const void*(*class_get_type)(void*);
     void*(*type_get_object)(const void*);
     void*(*class_get_methods)(void*,void**);
@@ -134,6 +136,19 @@ static constexpr float HandYawRate=115.f,HandPitchRate=100.f;
 static constexpr float Rad=.017453292519943295f;
 static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};}
 static void* lookRotation=nullptr;
+static void* climbRay=nullptr;
+static void* hitClass=nullptr;
+static void* sweepMethod=nullptr;
+struct ClimbState {
+    bool on=false,gravity=true,mantle=false;
+    void* body=nullptr;
+    Vec3 normal{},top{},mantleStart{};
+    float phase=0,timeout=0;
+    Vec2 moving{};
+};
+static ClimbState climb;
+static constexpr float ClimbSpeed=2.f,ClimbRange=1.05f,ClimbGap=.48f;
+static void endClimb();
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
@@ -428,7 +443,7 @@ static void applyPitch(void* head){
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
-    destroyThird();viewArmed=false;resetHands();
+    endClimb();destroyThird();viewArmed=false;resetHands();
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
@@ -468,6 +483,185 @@ static Vec3 normalized(Vec3 v,Vec3 fallback={0,0,1}){
     float n=length(v);return n>.0001f?v*(1.f/n):fallback;
 }
 static float dot(Vec3 a,Vec3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+static Vec3 cross(Vec3 a,Vec3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
+struct SurfaceHit {Vec3 point{},normal{};float distance=0;};
+static int surfaceMask(void* p){
+    // Reuse the game's locomotion layers, excluding the local rig, avatars,
+    // UI, water, and button colliders. Do not grant new climbable layers.
+    return field<int>(p,"locomotionEnabledLayers",0)&~0x1F34;
+}
+static bool raySurface(void* p,Vec3 from,Vec3 direction,float range,SurfaceHit& out){
+    if(!climbRay||!hitClass||!api.value_box||range<=0||!surfaceMask(p))return false;
+    alignas(16) unsigned char storage[128]={};
+    int mask=surfaceMask(p),ignore=1;direction=normalized(direction);
+    void* args[]={&from,&direction,storage,&range,&mask,&ignore};
+    if(!unbox<bool>(invoke(climbRay,nullptr,args)))return false;
+    auto boxed=api.value_box(hitClass,storage);
+    if(!boxed)return false;
+    out.point=get<Vec3>(boxed,"get_point");
+    out.normal=get<Vec3>(boxed,"get_normal");
+    out.distance=get<float>(boxed,"get_distance",-1);
+    if(!finite(out.distance)||out.distance<0||out.distance>range+.01f||length(out.normal)<.8f)return false;
+    out.normal=normalized(out.normal);
+    // Reject dynamic rigidbodies: this mode is for level geometry.
+    auto collider=call(boxed,"get_collider");
+    if(!alive(collider))return false;
+    auto attached=call(collider,"get_attachedRigidbody");
+    if(alive(attached)&&!get<bool>(attached,"get_isKinematic"))return false;
+    auto sc=klass("GorillaLocomotion","Surface");
+    if(sc&&api.class_get_type&&api.type_get_object){
+        auto type=api.type_get_object(api.class_get_type(sc));
+        auto gm=exact(api.object_get_class(collider),"GetComponent",{"System.Type"});
+        // GetComponent(Type) is inherited; fall back to Component's declaration.
+        if(!gm)gm=exact(klass("UnityEngine","Component"),"GetComponent",{"System.Type"});
+        void* a[]={type};auto surf=invoke(gm,collider,a);
+        if(alive(surf)&&field<float>(surf,"slipPercentage")>=.5f)return false;
+    }
+    return true;
+}
+static bool wallHit(void* p,Vec3 from,Vec3 toward,float range,SurfaceHit& out){
+    return raySurface(p,from,toward,range,out)&&std::abs(out.normal.y)<.65f;
+}
+static float clearTravel(void* body,Vec3 direction,float dist){
+    // Rigidbody sweep prevents intentional movement through solid geometry.
+    // If the exact overload isn't present, refuse climbing entirely.
+    if(!sweepMethod||dist<=0)return 0;
+    alignas(16) unsigned char storage[128]={};int ignore=1;
+    void* a[]={&direction,storage,&dist,&ignore};
+    auto result=invoke(sweepMethod,body,a);
+    if(!result)return 0;
+    if(!unbox<bool>(result))return dist;
+    auto hit=api.value_box(hitClass,storage);
+    return hit?clamp(get<float>(hit,"get_distance")-.025f,0,dist):0;
+}
+static void endClimb(){
+    if(climb.on&&alive(climb.body)){
+        set(climb.body,"set_useGravity",climb.gravity);
+        if(!get<bool>(climb.body,"get_isKinematic",true))set(climb.body,"set_linearVelocity",Vec3{});
+        LOG("Climb ended; original gravity restored");
+    }
+    climb=ClimbState{};
+}
+static bool beginClimb(void* p,void* body,void* head,Vec3 forward){
+    if(!climbRay||!hitClass||!api.value_box||!sweepMethod||
+       !method(api.object_get_class(body),"set_useGravity",1)||!method(api.object_get_class(body),"get_useGravity",0))return false;
+    if(field<bool>(p,"leftHandDisabled")&&field<bool>(p,"rightHandDisabled"))return false;
+    Vec3 eyes=get<Vec3>(head,"get_position"),chest=eyes+Vec3{0,-.45f,0};
+    SurfaceHit hit;
+    if(!wallHit(p,chest,forward,ClimbRange,hit)&&!wallHit(p,eyes,forward,ClimbRange,hit))return false;
+    climb=ClimbState{};climb.on=true;climb.body=body;climb.normal=hit.normal;
+    climb.gravity=get<bool>(body,"get_useGravity",true);
+    set(body,"set_useGravity",false);set(body,"set_linearVelocity",Vec3{});
+    sprint=false;LOG("Climb attached");return true;
+}
+static bool nearbyWall(void* p,Vec3 chest,Vec3 normal,Vec3 move,SurfaceHit& hit){
+    Vec3 inward=normal*(-1.f),right=normalized(cross(Vec3{0,1,0},inward),{1,0,0});
+    // Prefer the current wall; sample diagonal directions for corners.
+    Vec3 probe=chest+move;
+    if(wallHit(p,probe,inward,ClimbRange,hit)&&dot(hit.normal,normal)>.05f)return true;
+    for(float side:{-1.f,1.f}){
+        if(wallHit(p,probe,normalized(inward+right*side),ClimbRange,hit)&&dot(hit.normal,normal)>-.15f)return true;
+    }
+    return false;
+}
+static bool tryMantle(void* p,void* head,void* cap,Vec3 chest){
+    // Only start when a real walkable top is located above the body, ahead
+    // of the current wall. Limit top search to the natural reach region.
+    Vec3 eyes=get<Vec3>(head,"get_position"),inward=climb.normal*(-1.f);
+    inward.y=0;inward=normalized(inward);
+    float arm=clamp(field<float>(p,"maxArmLength",1.5f),.5f,1.5f);
+    SurfaceHit top,obstruction;
+    float radius=clamp(get<float>(cap,"get_radius",.25f),.12f,.6f);
+    float height=clamp(get<float>(cap,"get_height",1.4f),radius*2,2.2f);
+    Vec3 from=chest+inward*(ClimbGap+radius+.16f)+Vec3{0,arm+.25f,0};
+    if(raySurface(p,eyes,Vec3{0,1,0},arm,obstruction))return false;
+    if(!raySurface(p,from,Vec3{0,-1,0},arm+.8f,top)||top.normal.y<.75f||
+       top.point.y<chest.y-.2f||top.point.y>chest.y+arm)return false;
+    auto ct=transform(cap);Vec3 center=get<Vec3>(ct,"get_position");
+    center=center+get<Vec3>(cap,"get_center");
+    float feet=center.y-height*.5f;
+    // Confirm a top with space for the body, rather than teleport onto it.
+    Vec3 above=top.point+Vec3{0,.05f,0};
+    if(raySurface(p,above,Vec3{0,1,0},height,obstruction))return false;
+    climb.top=top.point;climb.mantle=true;climb.phase=0;
+    climb.mantleStart={center.x,feet,center.z};climb.timeout=0;
+    LOG("Climb ledge transition");return true;
+}
+static bool climbVelocity(void* p,void* body,void* cap,void* head,Vec2 stick,float dt,Vec3& out){
+    if(!climb.on||body!=climb.body)return false;
+    if((field<bool>(p,"leftHandDisabled")&&field<bool>(p,"rightHandDisabled"))||dt<=0){
+        endClimb();return false;
+    }
+    Vec3 chest=get<Vec3>(head,"get_position")+Vec3{0,-.45f,0};
+    auto ct=transform(cap);Vec3 center=get<Vec3>(ct,"get_position")+get<Vec3>(cap,"get_center");
+    float height=clamp(get<float>(cap,"get_height",1.4f),.24f,2.2f);
+    float feet=center.y-height*.5f;
+    Vec3 inward=climb.normal*(-1.f);inward.y=0;inward=normalized(inward);
+    Vec3 up{0,1,0};
+    if(climb.mantle){
+        climb.timeout+=dt;
+        if(climb.timeout>2.5f||stick.y<-.1f){endClimb();return false;}
+        if(stick.y<=.001f){out={};climb.moving={};return true;}
+        if(climb.phase==0&&feet>=climb.top.y+.05f)climb.phase=1;
+        if(climb.phase==0)out=up*ClimbSpeed;
+        else{
+            Vec3 delta=climb.top+center*(-1.f);delta.y=0;
+            if(length(delta)<.1f){endClimb();out={};return false;}
+            out=normalized(delta)*std::min(ClimbSpeed,length(delta)/std::max(dt,.016f));
+        }
+    }else{
+        SurfaceHit wall;
+        Vec3 right=normalized(cross(up,inward),{1,0,0});
+        Vec3 along=normalized(cross(climb.normal,right),up);
+        if(along.y<0)along=along*(-1);
+        Vec3 desired=(right*stick.x+along*stick.y)*ClimbSpeed;
+        if(!nearbyWall(p,chest,climb.normal,{},wall)){
+            if(stick.y>.1f&&tryMantle(p,head,cap,chest)){out=up*ClimbSpeed;}
+            else{endClimb();return false;}
+        }else{
+            climb.normal=wall.normal;
+            inward=climb.normal*(-1.f);inward.y=0;inward=normalized(inward);
+            right=normalized(cross(up,inward),{1,0,0});along=normalized(cross(climb.normal,right),up);
+            if(along.y<0)along=along*(-1);
+            desired=(right*stick.x+along*stick.y)*ClimbSpeed;
+            SurfaceHit ahead;
+            if(mag(stick)>.01f&&!nearbyWall(p,chest,climb.normal,desired*(dt+.10f),ahead)){
+                if(stick.y>.1f&&tryMantle(p,head,cap,chest))out=up*ClimbSpeed;
+                else out={};
+            }else{
+                // A floor beneath the capsule ends downward climbing.
+                if(stick.y<-.1f&&ground(body)){endClimb();return false;}
+                float correction=clamp((wall.distance-ClimbGap)*7.f,-1.f,1.f);
+                out=desired+inward*correction;
+            }
+        }
+    }
+    float speed=length(out);
+    if(speed>.001f){
+        Vec3 dir=out*(1.f/speed);
+        float step=std::max(dt,.016f);
+        float permitted=clearTravel(body,dir,speed*step+.025f);
+        if(permitted<speed*step)out=dir*(permitted/step);
+    }
+    climb.moving=stick;climb.phase=climb.mantle?climb.phase:0;
+    return true;
+}
+static bool climbHand(void* p,bool right,void* head,Vec3& at,Vec3& dir){
+    if(!climb.on||climb.mantle)return false;
+    Vec3 chest=get<Vec3>(head,"get_position")+Vec3{0,-.30f,0};
+    Vec3 inward=climb.normal*(-1.f);
+    Vec3 side=normalized(cross(Vec3{0,1,0},inward),{1,0,0});
+    // Cosmetic alternating reach: one hand remains near the surface while
+    // the other moves. Surface contact is verified independently of the pose.
+    float phase=climb.timeout*6.f+(right?3.14159265f:0.f);
+    float amount=mag(climb.moving);
+    float lift=.20f+.22f*std::sin(phase)*amount;
+    Vec3 from=chest+side*(right?.28f:-.28f)+Vec3{0,lift,0};
+    SurfaceHit hit;
+    if(!wallHit(p,from,inward,ClimbRange,hit))return false;
+    at=hit.point+hit.normal*(.035f+.055f*std::max(0.f,std::cos(phase))*amount);
+    dir=inward;return true;
+}
 static void hand(void* p,bool right,void* head){
     if(!p||!head)return;
     auto t=field<void*>(p,right?"rightHandTransform":"leftHandTransform");
@@ -494,6 +688,9 @@ static void hand(void* p,bool right,void* head){
     Vec3 at=h+shoulder+dir*d;
     Vec3 delta=at+h*(-1);
     if(length(delta)>arm)at=h+normalized(delta)*arm;
+    climbHand(p,right,head,at,dir);
+    delta=at+h*(-1);
+    if(length(delta)>arm)at=h+normalized(delta)*arm;
     if(field<bool>(p,right?"rightHandDisabled":"leftHandDisabled"))at=h;
     if(lookRotation){
         void* args[]={&dir,&up};
@@ -503,12 +700,15 @@ static void hand(void* p,bool right,void* head){
     set(t,"set_position",at);
     // Preserve the game's original hand offsets and reach clamp if callable.
     auto actual=call(p,right?"CurrentRightHandPosition":"CurrentLeftHandPosition");
-    set(follower,"set_position",unbox<Vec3>(actual,at));
+    Vec3 target=unbox<Vec3>(actual,at);
+    if(method(api.object_get_class(p),"FollowerToHand",2)){
+        void* a[]={follower,&target};call(p,"FollowerToHand",2,a);
+    }else set(follower,"set_position",target);
 }
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    if(p!=localPlayer){endClimb();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     Pad in=snapshot();unsigned menuEdges=takeMenuEdges();
     // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
@@ -527,7 +727,9 @@ static void updated(void* p,const void* info){
     if(get<bool>(call(dpad,"get_right"),"get_isPressed"))in.bits|=RightBit;
     if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))in.bits|=1;
     if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))in.bits|=2;
-    menuEdges|=(in.bits&~previous)&MenuBits;
+    if(padButton(gp,"get_buttonNorth"))in.bits|=8;
+    unsigned actionEdges=menuEdges|(in.bits&~previous);
+    menuEdges=actionEdges&MenuBits;
     if(!in.present&&!gp)closeMenu();
     if(menuEdges&ShareBit){
         if(menuMode)closeMenu();
@@ -552,13 +754,14 @@ static void updated(void* p,const void* info){
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     auto head=transform(field<void*>(p,"headCollider"));
     if(menuMode){
+        endClimb();
         menuScanClock+=dt;
         if(menuEdges||menuScanClock>=.10f){menuScanClock=0;menuFrame(head,menuEdges);}
     }
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32))||(in.bits&512))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32|8))||(actionEdges&8)||(in.bits&512))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -593,7 +796,7 @@ static void updated(void* p,const void* info){
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
     // RB arms sprint; returning the movement stick to neutral after
     // actually moving disarms it. RB is no longer a grip button.
-    if(edge(32)){sprint=true;sprintMoved=false;}
+    if((actionEdges&32)&&!climb.on&&!suppressActions){sprint=true;sprintMoved=false;}
     if(sprint){
         if(mag(walking)>.001f)sprintMoved=true;
         else if(sprintMoved&&mag(left)<.001f){sprint=false;sprintMoved=false;}
@@ -608,9 +811,31 @@ static void updated(void* p,const void* info){
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
     auto v=get<Vec3>(body,"get_linearVelocity");
     float speed=sprint?7.5f:4.5f;
+    bool jumped=false;
+    if(!suppressActions&&!menuMode&&(actionEdges&8)){
+        if(climb.on)endClimb();
+        else if(!beginClimb(p,body,head,f))LOG("Climb refused: no eligible nearby wall or physics API");
+    }
+    if(climb.on&&!suppressActions&&(actionEdges&1)){
+        Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;
+    }
+    if(climb.on){
+        // Keep both hands on the wall; manual hand offsets are retained for
+        // resuming ordinary gameplay. L3 means no left-stick climb movement.
+        if(!climb.mantle)climb.timeout+=dt;
+        Vec3 climbingVelocity{};
+        if(climbVelocity(p,body,cap,head,walking,dt,climbingVelocity)){
+            set(body,"set_linearVelocity",climbingVelocity);
+            hand(p,false,head);hand(p,true,head);
+            put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
+            renderView(head,dt,true);previous=in.bits;return;
+        }
+        v=get<Vec3>(body,"get_linearVelocity");
+    }
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
-    float step=clamp(dt*35.f,0,1);v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;
-    if(!suppressActions&&!menuMode&&edge(1)&&ground(body))v.y=6.26f;
+    float step=clamp(dt*35.f,0,1);
+    if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
+    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)&&ground(body))v.y=6.26f;
     set(body,"set_linearVelocity",v);
     hand(p,false,head);hand(p,true,head);
     // Keep the previously provisional LB grip only; right grip awaits the
@@ -673,7 +898,7 @@ static void install(){
         SYM(runtime_invoke);SYM(object_unbox);SYM(field_get_value);SYM(field_set_value);SYM(thread_attach);SYM(thread_detach);
 #undef SYM
 #define OPTIONAL(n,s) api.n=reinterpret_cast<decltype(api.n)>(dlsym(lib,"il2cpp_" s));
-        OPTIONAL(string_new,"string_new");OPTIONAL(object_new,"object_new");
+        OPTIONAL(string_new,"string_new");OPTIONAL(object_new,"object_new");OPTIONAL(value_box,"value_box");
         OPTIONAL(field_static_get_value,"field_static_get_value");
         OPTIONAL(class_get_type,"class_get_type");OPTIONAL(type_get_object,"type_get_object");
         OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");
@@ -707,6 +932,10 @@ static void install(){
         }
         if(!findMenuObjects||!arrayGet||!projectPoint||!menuRay)LOG("Menu API incomplete: no world-button selection");
         lookRotation=exact(klass("UnityEngine","Quaternion"),"LookRotation",{"UnityEngine.Vector3","UnityEngine.Vector3"});
+        hitClass=klass("UnityEngine","RaycastHit");
+        climbRay=exact(physicsClass,"Raycast",{"UnityEngine.Vector3","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
+        sweepMethod=exact(klass("UnityEngine","Rigidbody"),"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
+        if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Climb unavailable: exact physics API missing");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
