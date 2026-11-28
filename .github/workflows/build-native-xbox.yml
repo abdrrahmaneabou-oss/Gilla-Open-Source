@@ -1,7 +1,10 @@
 name: Native Xbox APK
 on:
-  # Manual only while controller mappings are being finalized.
   workflow_dispatch:
+  # Explicit build requests only; ordinary code edits do not start builds.
+  push:
+    branches: [xbox-native]
+    paths: ['native-xbox/build-request.txt']
 permissions:
   contents: read
 concurrency:
