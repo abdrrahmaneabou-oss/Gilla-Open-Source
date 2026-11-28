@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <vector>
 #include <cstdio>
+#include <iterator>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
@@ -39,16 +40,13 @@ static Pad readFrame(unsigned& edges,unsigned& released,unsigned& selected){std:
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotion(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes){
-    std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.axes=unsigned(axes);input.present=input.axes||input.known;
-}
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits,jint known,jint sequence,jint rawBit){
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes,jint bits,jint known,jint sequence,jint rawBit){
     std::lock_guard<std::mutex> g(lock);
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
     if(rising&16)pendingGripSelection=(unsigned(bits)&(64|128))>>6;
-    input.bits=bits;input.known=known;input.rawSequence=unsigned(sequence);input.rawBit=unsigned(rawBit);input.present=input.axes||input.known;
+    input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known)};
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
     std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;
@@ -103,6 +101,7 @@ struct Api {
     void*(*type_get_object)(const void*);
     void*(*class_get_methods)(void*,void**);
     const char*(*method_get_name)(const void*);
+    bool(*method_is_generic)(const void*);
     uint32_t(*method_get_param_count)(const void*);
     const void*(*method_get_param)(const void*,uint32_t);
     char*(*type_get_name)(const void*);
@@ -121,6 +120,9 @@ static void* lampClass=nullptr;
 static void* snapClass=nullptr;
 static void* poseClass=nullptr;
 static void* gamepadClass=nullptr;
+static void* joystickClass=nullptr;
+static void* inputControlClass=nullptr;
+static void* joystickChildMethod=nullptr;
 static void* xrTrackingClass=nullptr;
 static void* xrDevicesClass=nullptr;
 static void* cameraClass=nullptr;
@@ -468,6 +470,57 @@ static bool xrStickClick(int node){return xrFeature(node,"Primary2DAxisClick");}
 static bool padButton(void* pad,const char* name){return get<bool>(call(pad,name),"get_isPressed");}
 static float padTrigger(void* pad,const char* name){return clamp(unbox<float>(call(call(pad,name),"ReadValue")),0,1);}
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
+// Only explicit semantic control names are assigned Xbox actions. Generic
+// numbered buttons/trigger are not guessed, since layouts vary by vendor.
+struct JoySample {unsigned bits=0,known=0;Vec2 left{},right{};float lt=0,rt=0;bool genericTrigger=false,available=false;};
+static JoySample readJoystick(){
+    JoySample out;
+    auto joy=invoke(method(joystickClass,"get_current",0),nullptr);
+    static void* owner=nullptr;static void* buttons[15]={};
+    static void* l=nullptr;static void* rr=nullptr;static void* lt=nullptr;static void* rt=nullptr;
+    if(joy!=owner){
+        owner=joy;std::fill(std::begin(buttons),std::end(buttons),nullptr);l=rr=lt=rt=nullptr;
+        if(joy&&joystickChildMethod&&api.string_new){
+            auto child=[&](std::initializer_list<const char*> names)->void*{
+                for(auto n:names){auto name=api.string_new(n);void* args[]={name};auto v=invoke(joystickChildMethod,joy,args);if(v)return v;}
+                return nullptr;
+            };
+            buttons[0]=child({"buttonSouth","a","buttonA"});
+            buttons[1]=child({"buttonEast","b","buttonB"});
+            buttons[2]=child({"buttonWest","x","buttonX"});
+            buttons[3]=child({"buttonNorth","y","buttonY"});
+            buttons[4]=child({"leftShoulder","leftBumper","lb"});
+            buttons[5]=child({"rightShoulder","rightBumper","rb"});
+            buttons[6]=child({"leftStickButton","leftStickPress","l3"});
+            buttons[7]=child({"rightStickButton","rightStickPress","r3"});
+            buttons[8]=child({"startButton","menuButton","start"});
+            buttons[9]=child({"selectButton","viewButton","back"});
+            buttons[10]=child({"shareButton","captureButton"});
+            buttons[11]=child({"dpad/up","hat/up"});
+            buttons[12]=child({"dpad/down","hat/down"});
+            buttons[13]=child({"dpad/left","hat/left"});
+            buttons[14]=child({"dpad/right","hat/right"});
+            l=child({"leftStick","stick"});rr=child({"rightStick"});
+            lt=child({"leftTrigger","lt"});rt=child({"rightTrigger","rt"});
+        }
+    }
+    if(!joy)return out;out.available=true;
+    for(unsigned i=0;i<15;i++)if(buttons[i]&&method(api.object_get_class(buttons[i]),"get_isPressed",0)){
+        out.known|=1u<<i;if(get<bool>(buttons[i],"get_isPressed"))out.bits|=1u<<i;
+    }
+    // Verify the managed return type by using StickControl getters for the
+    // two axes. Never unbox a scalar as Vector2 on an unusual HID layout.
+    auto stick=[&](void* c)->Vec2{
+        if(!c)return {};
+        auto x=call(c,"get_x"),y=call(c,"get_y");
+        return {clamp(unbox<float>(call(x,"ReadValue")),-1,1),clamp(unbox<float>(call(y,"ReadValue")),-1,1)};
+    };
+    out.left=stick(l?l:call(joy,"get_stick"));out.right=stick(rr);
+    if(lt&&method(api.object_get_class(lt),"get_isPressed",0))out.lt=clamp(unbox<float>(call(lt,"ReadValue")),0,1);
+    if(rt&&method(api.object_get_class(rt),"get_isPressed",0))out.rt=clamp(unbox<float>(call(rt,"ReadValue")),0,1);
+    out.genericTrigger=get<bool>(call(joy,"get_trigger"),"get_isPressed");
+    return out;
+}
 static void applyPitch(void* head){
     if(!head)return;
     auto e=get<Vec3>(head,"get_localEulerAngles");
@@ -876,14 +929,15 @@ static void updated(void* p,const void* info){
     Pad in=readFrame(menuEdges,released,gripSelection);
     const unsigned queuedNative=menuEdges;
     unsigned nativeBits=in.bits,unityBits=0,xrBits=0;
+    auto joy=readJoystick();unsigned joystickBits=joy.bits;
     // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
     if(padL3(gp))unityBits|=64;
     if(padButton(gp,"get_rightStickButton"))unityBits|=128;
     if(padButton(gp,"get_rightShoulder"))unityBits|=32;
     if(padButton(gp,"get_leftShoulder"))unityBits|=16;
-    if(!(in.axes&4))in.lt=padTrigger(gp,"get_leftTrigger");
-    if(!(in.axes&8))in.rt=padTrigger(gp,"get_rightTrigger");
+    if(!(in.axes&4))in.lt=gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
+    if(!(in.axes&8))in.rt=gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
     if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
     if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
     auto dpad=call(gp,"get_dpad");
@@ -906,10 +960,15 @@ static void updated(void* p,const void* info){
         if(!(in.known&8)&&xrFeature(4,"SecondaryButton"))xrBits|=8;
         if(!(in.known&256)&&xrFeature(4,"MenuButton"))xrBits|=256;
     }
-    in.bits=nativeBits|((unityBits|xrBits)&~in.known);
+    joystickBits&=~in.known;
+    // A Gamepad is authoritative when present; Joystick contributes only
+    // when no Gamepad is exposed, with XR used for unknown controls.
+    if(gp)joystickBits=0;
+    else xrBits&=~joy.known;
+    in.bits=nativeBits|((unityBits|joystickBits|xrBits)&~in.known);
     unsigned actionEdges=menuEdges|(in.bits&~previous);
     menuEdges=actionEdges&MenuBits;
-    if(!in.present&&!gp)closeMenu();
+    if(!in.present&&!gp&&!joy.available)closeMenu();
     bool wasMenu=menuMode;
     bool changedMode=(menuEdges&ShareBit)!=0;
     if(menuEdges&ShareBit){
@@ -926,12 +985,12 @@ static void updated(void* p,const void* info){
     if(in.bits&256)viewArmed=false;
     if(!in.present&&nativeMode)stop(p);
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
-    Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
-    Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
+    Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),gp?padStick(gp,"get_leftStick"):joy.left);
+    Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),gp?padStick(gp,"get_rightStick"):joy.right);
     // The scope guard reports after the action branches (including early
     // exits). Only an actual state readback is described as confirmed.
     struct DebugState {
-        unsigned last=0,count=0,sourceNative=0,sourceUnity=0,sourceXR=0,seq=0,triggers=0;
+        unsigned last=0,count=0,sourceNative=0,sourceUnity=0,sourceJoystick=0,sourceXR=0,seq=0,triggers=0;
         std::string result[17];float elapsed=0;
     };
     static DebugState debug;
@@ -940,7 +999,7 @@ static void updated(void* p,const void* info){
     debug.triggers=triggerNow;
     if(debugEdges){
         debug.last=debugEdges;debug.sourceNative=(nativeBits|queuedNative)&debugEdges;
-        debug.sourceUnity=unityBits&debugEdges;debug.sourceXR=xrBits&debugEdges;
+        debug.sourceUnity=unityBits&debugEdges;debug.sourceJoystick=joystickBits&debugEdges;debug.sourceXR=xrBits&debugEdges;
         if((debugEdges&32768)&&(in.axes&4))debug.sourceNative|=32768;
         if((debugEdges&65536)&&(in.axes&8))debug.sourceNative|=65536;
         for(unsigned i=0;i<17;i++)if(debugEdges&(1u<<i)){debug.count++;debug.result[i]="RECEIVED / not yet executed";}
@@ -948,7 +1007,7 @@ static void updated(void* p,const void* info){
     if(in.rawSequence!=debug.seq){debug.seq=in.rawSequence;
         if(in.rawBit&&!(debugEdges&in.rawBit)){
             // Key arrived, but no mapped press was retained by this frame.
-            debug.last=in.rawBit;debug.sourceNative=in.rawBit;debug.sourceUnity=debug.sourceXR=0;
+            debug.last=in.rawBit;debug.sourceNative=in.rawBit;debug.sourceUnity=debug.sourceJoystick=debug.sourceXR=0;
             for(unsigned i=0;i<17;i++)if(in.rawBit&(1u<<i))debug.result[i]="NO NEW EDGE";
         }
     }
@@ -958,22 +1017,36 @@ static void updated(void* p,const void* info){
     };
     if(debugEdges&32768)result(32768,"LEFT REACH input > 50%");
     if(debugEdges&65536)result(65536,"RIGHT REACH input > 50%");
-    debug.elapsed+=dt;
+    // Real monotonic wall time, not clamped gameplay deltaTime. Count
+    // Unity frames between completed updates; fallback is labelled update Hz.
+    using Clock=std::chrono::steady_clock;
+    static auto reportAt=Clock::now(),sampleAt=reportAt;
+    static int priorFrame=-1;static unsigned completedUpdates=0;static float fps=0;static bool fpsFromFrames=false;
     auto flush=[&](){
-        if(!debugEdges&&debug.elapsed<.25f)return;
-        debug.elapsed=0;
+        ++completedUpdates;
+        auto now=Clock::now();
+        float interval=std::chrono::duration<float>(now-sampleAt).count();
+        if(interval>=.75f){
+            auto f=invoke(method(timeClass,"get_frameCount",0),nullptr);
+            int frame=unbox<int>(f,-1);
+            fpsFromFrames=frame>=0&&priorFrame>=0&&frame>=priorFrame;
+            fps=fpsFromFrames?float(frame-priorFrame)/interval:float(completedUpdates)/interval;
+            priorFrame=frame;completedUpdates=0;sampleAt=now;
+        }
+        if(!debugEdges&&std::chrono::duration<float>(now-reportAt).count()<.25f)return;
+        reportAt=now;
         const char* labels[]={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
         std::string line="Engine: ";
         if(!debug.last)line+="waiting for button";
         else{
             for(unsigned i=0;i<17;i++)if(debug.last&(1u<<i)){
                 unsigned bit=1u<<i;line+=labels[i];line+=" [";
-                line+=(debug.sourceNative&bit)?"Android":(debug.sourceUnity&bit)?"Unity":(debug.sourceXR&bit)?"XR":"axis/unknown";
+                line+=(debug.sourceNative&bit)?"Android":(debug.sourceUnity&bit)?"Gamepad":(debug.sourceJoystick&bit)?"Joystick":(debug.sourceXR&bit)?"XR":"axis/unknown";
                 line+="] ";line+=debug.result[i];line+="\n";
             }
         }
-        char tail[160];std::snprintf(tail,sizeof(tail),"Engine presses %u | Sprint %s\nL %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f",
-            debug.count,sprint?"ON":"OFF",left.x,left.y,look.x,look.y,in.lt,in.rt);
+        char tail[256];std::snprintf(tail,sizeof(tail),"Engine presses %u | Sprint %s\n%s %.1f | Gamepad %s | Joystick %s\nGeneric trigger %s\nL %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f",
+            debug.count,sprint?"ON":"OFF",fpsFromFrames?"FPS":"Update Hz",fps,gp?"YES":"NO",joy.available?"YES":"NO",joy.genericTrigger?"ON":"OFF",left.x,left.y,look.x,look.y,in.lt,in.rt);
         line+="\n";line+=tail;diagnostic(debug.seq,line.c_str());
     };
     struct FlushOnExit {decltype(flush)& f;~FlushOnExit(){f();}} onExit{flush};
@@ -1165,7 +1238,7 @@ static void install(){
         OPTIONAL(string_new,"string_new");OPTIONAL(object_new,"object_new");OPTIONAL(value_box,"value_box");
         OPTIONAL(field_static_get_value,"field_static_get_value");
         OPTIONAL(class_get_type,"class_get_type");OPTIONAL(type_get_object,"type_get_object");
-        OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");
+        OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");OPTIONAL(method_is_generic,"method_is_generic");
         OPTIONAL(method_get_param_count,"method_get_param_count");OPTIONAL(method_get_param,"method_get_param");
         OPTIONAL(type_get_name,"type_get_name");OPTIONAL(free_mem,"free");
         OPTIONAL(array_length,"array_length");OPTIONAL(string_length,"string_length");OPTIONAL(string_chars,"string_chars");
@@ -1177,6 +1250,20 @@ static void install(){
         lampClass=klass("","GillaHeadlamp");dynamiteClass=klass("","GillaDynamite");snapClass=klass("","SnapTurn");
         poseClass=klass("","TrackedPose");
         gamepadClass=klass("UnityEngine.InputSystem","Gamepad");
+        joystickClass=klass("UnityEngine.InputSystem","Joystick");
+        inputControlClass=klass("UnityEngine.InputSystem","InputControl");
+        // Select the non-generic TryGetChildControl(string) only. Never
+        // invoke an uninstantiated generic overload through IL2CPP.
+        if(inputControlClass&&api.method_is_generic&&api.class_get_methods&&api.method_get_name&&api.method_get_param_count&&api.method_get_param&&api.type_get_name&&api.free_mem){
+            void* it=nullptr;
+            while(auto m=api.class_get_methods(inputControlClass,&it)){
+                if(std::strcmp(api.method_get_name(m),"TryGetChildControl")||api.method_is_generic(m)||api.method_get_param_count(m)!=1)continue;
+                char* type=api.type_get_name(api.method_get_param(m,0));
+                bool match=type&&!std::strcmp(type,"System.String");if(type)api.free_mem(type);
+                if(match){joystickChildMethod=m;break;}
+            }
+        }
+        LOG("Joystick fallback: class=%d named controls=%d",joystickClass!=nullptr,joystickChildMethod!=nullptr);
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
         xrDevicesClass=klass("UnityEngine.XR","InputDevices");
         cameraClass=klass("UnityEngine","Camera");

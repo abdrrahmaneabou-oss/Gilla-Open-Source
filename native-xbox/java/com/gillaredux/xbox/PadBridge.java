@@ -32,14 +32,20 @@ public final class PadBridge {
     private static int engineSequence=0;
     private static String engineReport="Engine: waiting for Unity update";
     private static boolean reportPosted=false;
+    private static long lastEngineReport=0;
+    private static final android.os.Handler uiHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable watchdog=new Runnable(){public void run(){
+        Activity a=activity.get();if(a==null||a.isFinishing()||a.isDestroyed())return;
+        if(diagnostic==null||diagnostic.getVisibility()==View.VISIBLE)scheduleDiagnostic();
+        uiHandler.postDelayed(this,500);
+    }};
     private static DiagnosticOverlay diagnostic;
     private static final int SHARE=1024, UP=2048, DOWN=4096, LEFT=8192, RIGHT=16384;
     private static WeakReference<Activity> activity = new WeakReference<>(null);
     private static MenuOverlay overlay;
     private static native void nativeUiInit();
     private static InputManager manager;
-    private static native void nativeMotion(float x,float y,float rx,float ry,float lt,float rt,int axes);
-    private static native void nativeButtons(int bits,int known,int sequence,int rawBit);
+    private static native void nativeState(float x,float y,float rx,float ry,float lt,float rt,int axes,int bits,int known,int sequence,int rawBit);
     private static native void nativeClear();
     private PadBridge() {}
     public static synchronized void init(Activity a) {
@@ -49,6 +55,8 @@ public final class PadBridge {
         }
         activity = new WeakReference<>(a);
         nativeUiInit();
+        lastEngineReport=0;engineReport="Engine: waiting for Unity update";
+        uiHandler.removeCallbacks(watchdog);uiHandler.post(watchdog);
         if (manager == null) {
             manager = (InputManager)a.getSystemService(Context.INPUT_SERVICE);
             if (manager != null) manager.registerInputDeviceListener(new InputManager.InputDeviceListener() {
@@ -72,15 +80,12 @@ public final class PadBridge {
         int bits=0;for(int i=0;i<values.size();i++)bits|=values.valueAt(i);return bits;
     }
     private static void publishButtons(){
-        nativeButtons(combined(keyStates)|combined(hats),combined(knownKeys),keyCount,rawBit);
-        publishMotion();
-    }
-    private static void publishMotion(){
+        // All axes, held buttons and the raw sequence enter native code as one snapshot.
         float[] l=motionStates.get(axisDevices[0]),r=motionStates.get(axisDevices[1]),lt=motionStates.get(axisDevices[2]),rt=motionStates.get(axisDevices[3]);
         int b=combined(keyStates),knownBits=combined(knownKeys);
         int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null||(knownBits&L2)!=0?4:0)|(rt!=null||(knownBits&R2)!=0?8:0);
-        nativeMotion(l==null?0:l[0],l==null?0:l[1],r==null?0:r[2],r==null?0:r[3],
-          Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0),flags);
+        nativeState(l==null?0:l[0],l==null?0:l[1],r==null?0:r[2],r==null?0:r[3],
+          Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0),flags,b|combined(hats),knownBits,keyCount,rawBit);
     }
     private static boolean pad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD ||
@@ -158,7 +163,7 @@ public final class PadBridge {
                 if(fresh){
                     rawBit=0;lastRawName=KeyEvent.keyCodeToString(e.getKeyCode());
                     android.util.Log.i("GillaXbox","Unmapped pad key="+e.getKeyCode()+" scan="+e.getScanCode());
-                    scheduleDiagnostic();
+                    publishButtons();scheduleDiagnostic();
                 }
                 return false;
         }
@@ -196,17 +201,17 @@ public final class PadBridge {
         return index<names.length?names[index]:"unknown";
     }
     public static synchronized void inputHud(int sequence,String report){
-        engineSequence=sequence;engineReport=report;scheduleDiagnostic();
+        engineSequence=sequence;engineReport=report;lastEngineReport=android.os.SystemClock.elapsedRealtime();scheduleDiagnostic();
     }
     private static synchronized void scheduleDiagnostic(){
         Activity a=activity.get();if(a==null||reportPosted)return;
         reportPosted=true;
         // Post even on the main thread, coalescing multiple fast reports.
-        new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{
-            String report;int seq,raw,count,motion;String key,name;
+        uiHandler.post(()->{
+            String report;int seq,raw,count,motion;String key,name;long last;
             synchronized(PadBridge.class){
                 reportPosted=false;report=engineReport;seq=engineSequence;raw=rawBit;
-                count=keyCount;motion=motionCount;key=lastKey;name=lastRawName;
+                count=keyCount;motion=motionCount;key=lastKey;name=lastRawName;last=lastEngineReport;
             }
             if(a.isFinishing()||a.isDestroyed())return;
             ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
@@ -221,8 +226,10 @@ public final class PadBridge {
                 "Android: "+name+" RECEIVED #"+count;
             String body="XBOX DEBUG\n"+status+"\n"+key+"\n";
             if(count>seq&&raw!=0)body+="Engine: waiting for Android #"+count+"\n";
-            body+=report+"\nAndroid keys "+count+" | motion "+motion;
-            diagnostic.setText(body);
+            long age=last==0?0:android.os.SystemClock.elapsedRealtime()-last;
+            String health=!a.hasWindowFocus()?"PAUSED / NO FOCUS":last==0?"WAITING":age>1500?"STALLED / "+age+" ms":age>750?"SLOW / "+age+" ms":"RUNNING";
+            body+="Heartbeat: "+health+"\n"+report+"\nAndroid keys "+count+" | motion "+motion;
+            if(!body.contentEquals(diagnostic.getText()))diagnostic.setText(body);
         });
     }
     private static final class DiagnosticOverlay extends android.widget.TextView {
