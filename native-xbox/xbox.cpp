@@ -20,11 +20,14 @@
 struct Vec2 { float x=0,y=0; };
 struct Vec3 { float x=0,y=0,z=0; Vec3 operator+(Vec3 b)const{return{x+b.x,y+b.y,z+b.z};} Vec3 operator*(float f)const{return{x*f,y*f,z*f};} };
 struct Quat { float x=0,y=0,z=0,w=1; };
+// Unity Matrix4x4 value type: four contiguous columns, 16 floats.
+struct Mat4 { float m[16]={}; };
+static_assert(sizeof(Mat4)==64,"Unity Matrix4x4 layout");
 struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0,rawSequence=0,rawBit=0; bool present=false; };
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
-static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|64|512;
+static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|64|128|512;
 static constexpr float AimOn=.12f,AimOff=.08f;
 static bool aimLatched(float v,bool was){return v>=(was?AimOff:AimOn);}
 static unsigned reachSelection(float lt,float rt){return (lt>=AimOn?1u:0u)|(rt>=AimOn?2u:0u);}
@@ -139,13 +142,15 @@ static void* physicsClass=nullptr;
 static void* prefsClass=nullptr;
 static void* freecamClass=nullptr;
 static void* killcamClass=nullptr;
-static void* thirdCam=nullptr;
-static void* thirdObject=nullptr;
 static void* baseCam=nullptr;
+static void* viewTransform=nullptr;
 static int baseMask=0;
 static bool maskSaved=false,thirdWanted=false,prefsLoaded=false,viewArmed=false;
+static bool viewMoved=false,viewMatrix=false,viewStereo=false;
+static Vec3 viewBaseLocal{},viewLastLocal{},viewSafe{};
 static float viewBlend=0;
-static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=1.3f;
+static const char* viewState="FIRST PERSON";
+static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=.45f;
 static constexpr int MirrorOnlyLayer=1<<10, FirstPersonLayer=1<<9;
 static void* cameraCast=nullptr;
 static void* findMenuObjects=nullptr;
@@ -260,57 +265,58 @@ static void* exact(void* c,const char* name,std::initializer_list<const char*> t
     return nullptr;
 }
 static float length(Vec3 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);}
-static void destroyThird(){
-    if(maskSaved&&alive(baseCam))set(baseCam,"set_cullingMask",baseMask);
-    if(alive(thirdCam))set(thirdCam,"set_enabled",false);
-    if(alive(thirdObject)){
-        void* a[]={thirdObject};invoke(method(objectClass,"Destroy",1),nullptr,a);
+// Own only the original camera's presentation state. Never disable it,
+// blank its mask, create a competing XR camera, or move the tracked head.
+static void viewStatus(const char* state){
+    if(std::strcmp(viewState,state)){viewState=state;LOG("VIEW: %s",state);}
+}
+static void restoreCameraPosition(){
+    if(viewMoved&&alive(viewTransform)){
+        auto now=get<Vec3>(viewTransform,"get_localPosition");
+        // If original tracking already replaced our offset, leave it alone.
+        if(length(now+viewLastLocal*(-1.f))<.001f)set(viewTransform,"set_localPosition",viewBaseLocal);
     }
-    thirdCam=nullptr;thirdObject=nullptr;baseCam=nullptr;maskSaved=false;viewBlend=0;
+    viewMoved=false;
+}
+static void destroyThird(){
+    restoreCameraPosition();
+    if(alive(baseCam)){
+        if(viewMatrix)call(baseCam,"ResetWorldToCameraMatrix");
+        if(viewStereo)call(baseCam,"ResetStereoViewMatrices");
+        if(maskSaved)set(baseCam,"set_cullingMask",baseMask);
+    }
+    baseCam=nullptr;viewTransform=nullptr;maskSaved=viewMatrix=viewStereo=false;
+    viewBlend=0;viewSafe={};
 }
 static void loadView(){
     if(prefsLoaded)return;
     prefsLoaded=true;
+    // Use a new preference key; never boot into the failed legacy camera mode.
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxThirdPerson");
+    auto key=api.string_new("GillaXboxView06");
     int def=0;void* a[]={key,&def};
     thirdWanted=unbox<int>(invoke(method(prefsClass,"GetInt",2),nullptr,a))!=0;
 }
 static void saveView(){
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxThirdPerson");
+    auto key=api.string_new("GillaXboxView06");
     int value=thirdWanted?1:0;void* a[]={key,&value};
     invoke(method(prefsClass,"SetInt",2),nullptr,a);
-    invoke(method(prefsClass,"Save",0),nullptr);
-}
-static bool createThird(void* original){
-    if(!alive(original)||!cameraClass||!gameObjectClass||!api.object_new||
-       !api.class_get_type||!api.type_get_object||!api.string_new||!cameraCast)return false;
-    auto add=exact(gameObjectClass,"AddComponent",{"System.Type"});
-    auto ctor=exact(gameObjectClass,".ctor",{"System.String"});
-    if(!add||!ctor||!method(cameraClass,"CopyFrom",1))return false;
-    thirdObject=api.object_new(gameObjectClass);
-    auto name=api.string_new("XboxThirdPersonCamera");
-    void* ca[]={name};invoke(ctor,thirdObject,ca);
-    if(!alive(thirdObject)){thirdObject=nullptr;return false;}
-    auto type=api.type_get_object(api.class_get_type(cameraClass));
-    void* aa[]={type};thirdCam=invoke(add,thirdObject,aa);
-    if(!alive(thirdCam)){destroyThird();return false;}
-    void* copy[]={original};invoke(method(cameraClass,"CopyFrom",1),thirdCam,copy);
-    // Keep the original MainCamera tag and transform for gameplay and XR tracking.
-    // Render through an untagged presentation-only camera, with no AudioListener.
-    baseCam=original;baseMask=get<int>(original,"get_cullingMask");maskSaved=true;
-    set(thirdCam,"set_depth",get<float>(original,"get_depth")+1.f);
-    set(thirdCam,"set_nearClipPlane",.035f);
-    set(thirdCam,"set_enabled",true);
-    LOG("Third-person presentation camera created");
-    return true;
+    // Unity flushes PlayerPrefs on normal app lifecycle; no synchronous
+    // disk Save in a gameplay button callback.
 }
 static bool blocked(Vec3 from,Vec3 dir,float distance){
-    // Match the original spectator's solid layer exclusions and ignore triggers.
+    // Same solid layer exclusions used by KillCam; never look through walls.
     float radius=.12f;int mask=~0x1704,ignore=1;
-    void* a[]={&from,&radius,&dir,&distance,&mask,&ignore};
-    return unbox<bool>(invoke(cameraCast,nullptr,a));
+    if(cameraCast){
+        void* a[]={&from,&radius,&dir,&distance,&mask,&ignore};
+        auto answer=invoke(cameraCast,nullptr,a);if(answer)return unbox<bool>(answer);
+    }
+    if(menuRay){
+        void* a[]={&from,&dir,&distance,&mask,&ignore};
+        auto answer=invoke(menuRay,nullptr,a);if(answer)return unbox<bool>(answer);
+    }
+    return true;
 }
 static Vec3 safeOffset(Vec3 origin,Vec3 offset){
     float dist=length(offset);
@@ -324,39 +330,141 @@ static Vec3 safeOffset(Vec3 origin,Vec3 offset){
     }
     return dir*std::max(0.f,lo-.08f);
 }
+static bool validMatrix(const Mat4& m){
+    for(float v:m.m)if(!finite(v))return false;
+    return std::abs(m.m[15]-1.f)<.01f&&
+           std::abs(m.m[3])+std::abs(m.m[7])+std::abs(m.m[11])<.01f&&
+           std::abs(m.m[0])+std::abs(m.m[4])+std::abs(m.m[8])>.5f;
+}
+static Mat4 offsetMatrix(Mat4 m,Vec3 offset){
+    // V' = V * T(-offset), preserving rotation, XR eye separation and
+    // the original projection. Matrix4x4 stores columns contiguously.
+    for(int row=0;row<4;row++)
+        m.m[12+row]-=m.m[row]*offset.x+m.m[4+row]*offset.y+m.m[8+row]*offset.z;
+    return m;
+}
+static bool sameMatrix(const Mat4& a,const Mat4& b){
+    if(!validMatrix(a)||!validMatrix(b))return false;
+    for(int i=0;i<16;i++)if(std::abs(a.m[i]-b.m[i])>.002f)return false;
+    return true;
+}
+static bool cameraLeafOfHead(void* tr,void* head){
+    // A distinct leaf under the tracked head can be offset physically
+    // without moving the head collider, hand rig, avatar or player root.
+    if(!alive(tr)||tr==head||get<int>(tr,"get_childCount",-1)!=0)return false;
+    auto parent=call(tr,"get_parent");
+    for(int i=0;i<32&&alive(parent);i++,parent=call(parent,"get_parent"))
+        if(parent==head)return true;
+    return false;
+}
+static bool moveCameraLeaf(void* tr,Vec3 offset){
+    auto parent=call(tr,"get_parent");
+    if(!alive(parent))return false;
+    restoreCameraPosition();
+    Vec3 local=get<Vec3>(tr,"get_localPosition");
+    void* a[]={&offset};auto converted=call(parent,"InverseTransformVector",1,a);
+    if(!converted)return false;
+    auto delta=unbox<Vec3>(converted);
+    auto want=local+delta;
+    auto before=get<Vec3>(tr,"get_position");
+    set(tr,"set_localPosition",want);
+    viewTransform=tr;viewBaseLocal=local;viewLastLocal=want;viewMoved=true;
+    auto after=get<Vec3>(tr,"get_position");
+    if(length(after+before*(-1.f)+offset*(-1.f))>.025f){restoreCameraPosition();return false;}
+    return true;
+}
+static bool matrixCamera(void* camera,Vec3 offset){
+    auto c=api.object_get_class(camera);
+    if(!method(c,"get_worldToCameraMatrix",0)||!method(c,"set_worldToCameraMatrix",1)||
+       !method(c,"ResetWorldToCameraMatrix",0))return false;
+    call(camera,"ResetWorldToCameraMatrix");
+    auto original=call(camera,"get_worldToCameraMatrix");
+    if(!original)return false;
+    auto m=unbox<Mat4>(original);
+    if(!validMatrix(m))return false;
+    auto want=offsetMatrix(m,offset);
+    if(!validMatrix(want))return false;
+    set(camera,"set_worldToCameraMatrix",want);viewMatrix=true;
+    if(!sameMatrix(get<Mat4>(camera,"get_worldToCameraMatrix"),want))return false;
+    bool stereo=get<bool>(camera,"get_stereoEnabled");
+    if(stereo){
+        // For XR the individual eye views must move too. Preserve each
+        // original eye's transform, never copy one eye into the other.
+        auto getEye=method(c,"GetStereoViewMatrix",1);
+        auto setEye=method(c,"SetStereoViewMatrix",2);
+        auto resetEye=method(c,"ResetStereoViewMatrices",0);
+        if(!getEye||!setEye||!resetEye)return false;
+        invoke(resetEye,camera);viewStereo=true;
+        for(int eye=0;eye<2;eye++){
+            void* ea[]={&eye};
+            auto raw=invoke(getEye,camera,ea);if(!raw)return false;
+            auto eyeBase=unbox<Mat4>(raw);if(!validMatrix(eyeBase))return false;
+            auto eyeWant=offsetMatrix(eyeBase,offset);
+            void* args[]={&eye,&eyeWant};invoke(setEye,camera,args);
+            auto got=invoke(getEye,camera,ea);
+            if(!got||!sameMatrix(unbox<Mat4>(got),eyeWant))return false;
+        }
+    }else if(viewStereo){call(camera,"ResetStereoViewMatrices");viewStereo=false;}
+    return true;
+}
 static void renderView(void* head,float dt,bool advance){
-    if(!active||!head)return;
+    if(!active||!alive(head))return;
     loadView();
-    // Never take ownership of the original death/free camera.
+    if(!thirdWanted&&viewBlend<=0.f){if(baseCam)destroyThird();viewStatus("FIRST PERSON");return;}
+    // Retain the game's ownership of death/freecam and never touch their cameras.
     void* kill=nullptr;
     if(killcamClass&&api.field_static_get_value){
         auto f=api.class_get_field_from_name(killcamClass,"Local");
         if(f)api.field_static_get_value(f,&kill);
     }
     if((alive(kill)&&get<bool>(kill,"get_Busy"))||
-       unbox<bool>(invoke(method(freecamClass,"get_On",0),nullptr))){destroyThird();return;}
+       unbox<bool>(invoke(method(freecamClass,"get_On",0),nullptr))){
+        if(baseCam)destroyThird();viewStatus("SUSPENDED / ORIGINAL CAMERA");return;
+    }
     auto original=invoke(method(cameraClass,"get_main",0),nullptr);
-    if(!alive(original)){destroyThird();return;}
-    if(thirdCam&&(!alive(thirdCam)||baseCam!=original))destroyThird();
-    if(!thirdWanted&&viewBlend<=0.f){if(thirdCam)destroyThird();return;}
-    if(!thirdCam&&!createThird(original))return;
-    if(advance)viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
-    if(!thirdWanted&&viewBlend<=0.f){destroyThird();return;}
-    float t=viewBlend*viewBlend*(3.f-2.f*viewBlend);
-    auto first=transform(original),out=transform(thirdCam);
-    if(!first||!out){destroyThird();return;}
-    Vec3 origin=get<Vec3>(first,"get_position");
-    Vec3 forward=get<Vec3>(head,"get_forward"),up=get<Vec3>(head,"get_up");
-    // Orbit with the existing yaw and pitch; never change the player's actual pose.
-    Vec3 offset=(forward*(-ViewDistance)+up*ViewHeight)*t;
-    Vec3 safe=safeOffset(origin,offset);
-    set(out,"set_position",origin+safe);
-    set(out,"set_rotation",get<Quat>(head,"get_rotation"));
-    // Reveal the local mirror body, hide first-person-only meshes when pulled back.
-    bool bodyVisible=length(safe)>.40f;
-    int mask=bodyVisible?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
-    set(thirdCam,"set_cullingMask",mask);
-    set(baseCam,"set_cullingMask",0);
+    if(!alive(original)||!get<bool>(original,"get_enabled")){
+        if(baseCam)destroyThird();viewStatus("WAITING / MAIN CAMERA");return;
+    }
+    if(baseCam&&baseCam!=original)destroyThird();
+    if(!baseCam){
+        baseCam=original;baseMask=get<int>(original,"get_cullingMask",-1);maskSaved=true;
+    }
+    if(!cameraCast&&!menuRay){destroyThird();viewStatus("UNAVAILABLE / COLLISION API");return;}
+    auto tr=transform(original);
+    if(!alive(tr)){destroyThird();viewStatus("UNAVAILABLE / CAMERA TRANSFORM");return;}
+    if(advance){
+        viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
+        if(!thirdWanted&&viewBlend<=0.f){destroyThird();viewStatus("FIRST PERSON");return;}
+        float t=viewBlend*viewBlend*(3.f-2.f*viewBlend);
+        Vec3 forward=get<Vec3>(head,"get_forward"),up=get<Vec3>(head,"get_up");
+        viewSafe=safeOffset(get<Vec3>(head,"get_position"),(forward*(-ViewDistance)+up*ViewHeight)*t);
+    }
+    if(length(viewSafe)<.02f){
+        // A wall may temporarily force the first-person position.
+        restoreCameraPosition();
+        if(viewMatrix)call(original,"ResetWorldToCameraMatrix");
+        if(viewStereo)call(original,"ResetStereoViewMatrices");
+        viewMatrix=viewStereo=false;
+        set(original,"set_cullingMask",baseMask);viewStatus("THIRD PERSON / CLOSE TO WALL");return;
+    }
+    bool ok=false;
+    if(cameraLeafOfHead(tr,head)){
+        if(viewMatrix)call(original,"ResetWorldToCameraMatrix");
+        if(viewStereo)call(original,"ResetStereoViewMatrices");
+        viewMatrix=viewStereo=false;
+        ok=moveCameraLeaf(tr,viewSafe);
+        if(ok)viewStatus("THIRD PERSON / ORIGINAL CAMERA POSITION");
+    }
+    if(!ok){
+        restoreCameraPosition();
+        ok=matrixCamera(original,viewSafe);
+        if(ok)viewStatus(viewStereo?"THIRD PERSON / XR EYE MATRICES":"THIRD PERSON / VIEW MATRIX");
+    }
+    if(!ok){destroyThird();viewStatus("UNAVAILABLE / CAMERA WRITE FAILED");return;}
+    // Local avatar body is on MirrorOnly; first-person meshes are on
+    // FirstPerson (confirmed in original TagManager). Preserve all other layers.
+    int mask=length(viewSafe)>.40f?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
+    if(mask!=0&&get<int>(original,"get_cullingMask")!=mask)set(original,"set_cullingMask",mask);
 }
 // Menu interactions use original world buttons and their existing Click handlers.
 struct MenuChoice{void* obj;int id;Vec3 pos;Vec3 screen;float range;bool back;};
@@ -381,7 +489,7 @@ static bool menuVisible(Vec3 from,Vec3 point){
 static std::vector<MenuChoice> menuChoices(void* head){
     std::vector<MenuChoice> out;
     if(!findMenuObjects||!arrayGet||!projectPoint||!api.array_length||!api.class_get_type||!api.type_get_object||!head)return out;
-    auto cam=alive(thirdCam)?thirdCam:invoke(method(cameraClass,"get_main",0),nullptr);
+    auto cam=invoke(method(cameraClass,"get_main",0),nullptr);
     if(!alive(cam))return out;
     Vec3 origin=get<Vec3>(head,"get_position");
     for(auto c:menuTypes){
@@ -1086,7 +1194,7 @@ static void updated(void* p,const void* info){
         }
         char tail[256];std::snprintf(tail,sizeof(tail),"Engine presses %u | Sprint %s\n%s %.1f | Gamepad %s | Joystick %s\nGeneric trigger %s\nL %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f",
             debug.count,sprint?"ON":"OFF",fpsFromFrames?"FPS":"Update Hz",fps,gp?"YES":"NO",joy.available?"YES":"NO",joy.genericTrigger?"ON":"OFF",left.x,left.y,look.x,look.y,in.lt,in.rt);
-        line+="\n";line+=tail;
+        line+="\n";line+=tail;line+="\nView: ";line+=viewState;
         // Passive logging from existing sampled values; no additional managed
         // calls or hooks. Log edges immediately, and heartbeat every 2 seconds.
         static auto lastLog=Clock::time_point{};
@@ -1132,13 +1240,15 @@ static void updated(void* p,const void* info){
     }
     if(!active||chord){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
-    // Toggle on release of a standalone View press so Menu+View never toggles perspective.
+    // Toggle immediately on a queued press; release is not required.
+    // Menu held first still preserves the Menu+View deactivation chord.
     loadView();
-    if((actionEdges&512)&&!(in.bits&256)){viewArmed=true;result(512,"WAITING FOR RELEASE");}
-    if(!(in.bits&512)&&((previous|released)&512)){
-        if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();result(512,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");LOG("View: %s",thirdWanted?"third person":"first person");}
-        viewArmed=false;
-    }
+    unsigned viewEdges=actionEdges&(512u|128u);
+    if(viewEdges&&!suppressActions&&!(in.bits&256)&&!chord){
+        thirdWanted=!thirdWanted;saveView();
+        result(viewEdges,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");
+        LOG("View button mask=%X target=%s",viewEdges,thirdWanted?"third person":"first person");
+    }else if(viewEdges)result(viewEdges,"VIEW suppressed / MENU");
     // Trigger-held aim: each trigger changes only its corresponding stick.
     // A small hysteresis prevents switching on/off around the resting value.
     left=dead(left);look=dead(look);
@@ -1146,7 +1256,7 @@ static void updated(void* p,const void* info){
     aimRightHeld=aimLatched(in.rt,aimRightHeld);
     bool leftAim=aimLeftHeld&&!climb.on&&!suppressActions;
     bool rightAim=aimRightHeld&&!climb.on&&!suppressActions;
-    if(debugEdges&128)result(128,"UNASSIGNED");
+    // R3 is a temporary alternate perspective button for the View test.
     if(debugEdges&32)result(32,"UNASSIGNED");
     if(debugEdges&64&&leftAim)result(64,"SPRINT refused / LEFT HAND AIM");
     if(!suppressActions){
@@ -1267,11 +1377,11 @@ static void posed(void* p,const void* info){
         auto localHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
         // Hand collision and positioning run once per Player.Update only.
         // Rendering callbacks must not repeat physics queries.
-        if(thirdCam&&localHead&&head==localHead)renderView(head,0,false);
+        if(baseCam&&localHead&&head==localHead)renderView(head,0,false);
     }
 }
 static bool pressed(const void* info){
-    // Active Xbox input toggles the lamp once from X via the original Set().
+    // Active Xbox input toggles the lamp once from LB via the original Set().
     // Do not also process the legacy VR/keyboard button while active.
     if(active||menuMode)return false;
     return origPressed(info);
@@ -1349,7 +1459,7 @@ static void install(){
         sweepMethod=exact(klass("UnityEngine","Rigidbody"),"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
         if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Climb unavailable: exact physics API missing");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
-        if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
+        if(!cameraCast&&!menuRay)LOG("Third person unavailable: no camera clearance API");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         bool ok=hook(playerClass,"Update",0,updated,&origUpdate);
         if(ok){
