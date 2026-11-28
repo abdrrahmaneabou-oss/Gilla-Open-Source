@@ -38,9 +38,11 @@ jobs:
           fi
           echo "$BASE_SHA  work/base.apk" | sha256sum -c -
       - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
       - name: SDK and dependencies
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
           curl --fail --location --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o work/apktool.jar
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/jmpews/Dobby.git work/dobby
           git -C work/dobby rev-parse HEAD
