@@ -1,1 +1,2 @@
-REWRITE 01 — clean stage 1: left stick, right stick, B; run host tests and compile full APK. No delta base assumed.
+REWRITE 01 — unchanged stage 1 controls; verified XDelta from user-confirmed build #31
+Delta base run: 46195685347
