@@ -27,7 +27,11 @@ public final class PadBridge {
     private static final int[] axisDevices={-1,-1,-1,-1};
     private static volatile int keyCount=0,motionCount=0;
     private static final int L2=32768,R2=65536;
-    private static volatile String lastKey="none";
+    private static volatile String lastKey="none",lastRawName="none";
+    private static volatile int rawBit=0;
+    private static int engineSequence=0;
+    private static String engineReport="Engine: waiting for Unity update";
+    private static boolean reportPosted=false;
     private static DiagnosticOverlay diagnostic;
     private static final int SHARE=1024, UP=2048, DOWN=4096, LEFT=8192, RIGHT=16384;
     private static WeakReference<Activity> activity = new WeakReference<>(null);
@@ -35,7 +39,7 @@ public final class PadBridge {
     private static native void nativeUiInit();
     private static InputManager manager;
     private static native void nativeMotion(float x,float y,float rx,float ry,float lt,float rt,int axes);
-    private static native void nativeButtons(int bits,int known);
+    private static native void nativeButtons(int bits,int known,int sequence,int rawBit);
     private static native void nativeClear();
     private PadBridge() {}
     public static synchronized void init(Activity a) {
@@ -68,7 +72,7 @@ public final class PadBridge {
         int bits=0;for(int i=0;i<values.size();i++)bits|=values.valueAt(i);return bits;
     }
     private static void publishButtons(){
-        nativeButtons(combined(keyStates)|combined(hats),combined(knownKeys));
+        nativeButtons(combined(keyStates)|combined(hats),combined(knownKeys),keyCount,rawBit);
         publishMotion();
     }
     private static void publishMotion(){
@@ -125,7 +129,8 @@ public final class PadBridge {
         boolean controller=pad(e.getSource())||(src!=null&&pad(src.getSources()));
         boolean standard=KeyEvent.isGamepadButton(e.getKeyCode());
         if(!controller&&!standard)return false;
-        if(e.getAction()==KeyEvent.ACTION_DOWN&&e.getRepeatCount()==0){keyCount++;lastKey=KeyEvent.keyCodeToString(e.getKeyCode())+" scan="+e.getScanCode()+" id="+e.getDeviceId();}
+        boolean fresh=e.getAction()==KeyEvent.ACTION_DOWN&&e.getRepeatCount()==0;
+        if(fresh){keyCount++;lastKey=KeyEvent.keyCodeToString(e.getKeyCode())+" scan="+e.getScanCode()+" id="+e.getDeviceId();}
         int bit;
         switch(e.getKeyCode()) {
             case KeyEvent.KEYCODE_BUTTON_A: bit=1;break;
@@ -150,15 +155,20 @@ public final class PadBridge {
             case KeyEvent.KEYCODE_BUTTON_1:
             case KeyEvent.KEYCODE_F12: bit=SHARE;break;
             default:
-                if(e.getAction()==KeyEvent.ACTION_DOWN)
+                if(fresh){
+                    rawBit=0;lastRawName=KeyEvent.keyCodeToString(e.getKeyCode());
                     android.util.Log.i("GillaXbox","Unmapped pad key="+e.getKeyCode()+" scan="+e.getScanCode());
+                    scheduleDiagnostic();
+                }
                 return false;
         }
+        if(fresh){rawBit=bit;lastRawName=buttonName(bit);}
         int id=e.getDeviceId(),buttons=keyStates.get(id,0);
         if(e.getAction()==KeyEvent.ACTION_DOWN)buttons|=bit;
         else if(e.getAction()==KeyEvent.ACTION_UP)buttons&=~bit;
         else return false;
         knownKeys.put(id,knownKeys.get(id)|bit);keyStates.put(id,buttons);publishButtons();
+        if(fresh)scheduleDiagnostic();
         return false;
     }
     // Called from the Unity thread; Android draws only a noninteractive status overlay.
@@ -180,23 +190,44 @@ public final class PadBridge {
     }
     // Read-only, low-frequency diagnostics; tap the small panel to hide it.
     // A new activity recreates it. No input interception outside the panel.
-    public static void inputHud(String report) {
-        Activity a=activity.get();if(a==null)return;
-        a.runOnUiThread(()->{
+    private static String buttonName(int bit){
+        String[] names={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
+        int index=Integer.numberOfTrailingZeros(bit);
+        return index<names.length?names[index]:"unknown";
+    }
+    public static synchronized void inputHud(int sequence,String report){
+        engineSequence=sequence;engineReport=report;scheduleDiagnostic();
+    }
+    private static synchronized void scheduleDiagnostic(){
+        Activity a=activity.get();if(a==null||reportPosted)return;
+        reportPosted=true;
+        // Post even on the main thread, coalescing multiple fast reports.
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{
+            String report;int seq,raw,count,motion;String key,name;
+            synchronized(PadBridge.class){
+                reportPosted=false;report=engineReport;seq=engineSequence;raw=rawBit;
+                count=keyCount;motion=motionCount;key=lastKey;name=lastRawName;
+            }
             if(a.isFinishing()||a.isDestroyed())return;
             ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
             if(diagnostic==null||diagnostic.getContext()!=a){
                 diagnostic=new DiagnosticOverlay(a);
                 FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.LEFT);
-                lp.topMargin=(int)(45*a.getResources().getDisplayMetrics().density);
+                lp.topMargin=(int)(8*a.getResources().getDisplayMetrics().density);
+                lp.leftMargin=(int)(8*a.getResources().getDisplayMetrics().density);
                 root.addView(diagnostic,lp);
             }
-            diagnostic.setText("Xbox input | Android keys="+keyCount+" motion="+motionCount+"\n"+lastKey+"\n"+report);
+            String status=count==0?"Android: no key yet":raw==0?"Android: UNMAPPED "+name:
+                "Android: "+name+" RECEIVED #"+count;
+            String body="XBOX DEBUG\n"+status+"\n"+key+"\n";
+            if(count>seq&&raw!=0)body+="Engine: waiting for Android #"+count+"\n";
+            body+=report+"\nAndroid keys "+count+" | motion "+motion;
+            diagnostic.setText(body);
         });
     }
     private static final class DiagnosticOverlay extends android.widget.TextView {
-        DiagnosticOverlay(Context c){super(c);setTextSize(10);setTextColor(Color.WHITE);
-            setBackgroundColor(0xB0000000);setPadding(7,3,7,3);
+        DiagnosticOverlay(Context c){super(c);setTextSize(11);setTextColor(Color.WHITE);
+            setBackgroundColor(0xC0000000);setPadding(9,5,9,5);
             setOnClickListener(v->setVisibility(View.GONE));}
     }
     private static final class MenuOverlay extends View {

@@ -19,7 +19,7 @@
 struct Vec2 { float x=0,y=0; };
 struct Vec3 { float x=0,y=0,z=0; Vec3 operator+(Vec3 b)const{return{x+b.x,y+b.y,z+b.z};} Vec3 operator*(float f)const{return{x*f,y*f,z*f};} };
 struct Quat { float x=0,y=0,z=0,w=1; };
-struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0; bool present=false; };
+struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0,rawSequence=0,rawBit=0; bool present=false; };
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
@@ -42,13 +42,13 @@ static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotion(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes){
     std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.axes=unsigned(axes);input.present=input.axes||input.known;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits,jint known){
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits,jint known,jint sequence,jint rawBit){
     std::lock_guard<std::mutex> g(lock);
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
     if(rising&16)pendingGripSelection=(unsigned(bits)&(64|128))>>6;
-    input.bits=bits;input.known=known;input.present=input.axes||input.known;
+    input.bits=bits;input.known=known;input.rawSequence=unsigned(sequence);input.rawBit=unsigned(rawBit);input.present=input.axes||input.known;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
     std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;
@@ -56,7 +56,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear
 
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
     if(!bridgeClass)bridgeClass=(jclass)env->NewGlobalRef(cls);
-    if(bridgeClass){hudMethod=env->GetStaticMethodID(bridgeClass,"menuHud","(ZFFFF)V");inputHudMethod=env->GetStaticMethodID(bridgeClass,"inputHud","(Ljava/lang/String;)V");}
+    if(bridgeClass){hudMethod=env->GetStaticMethodID(bridgeClass,"menuHud","(ZFFFF)V");inputHudMethod=env->GetStaticMethodID(bridgeClass,"inputHud","(ILjava/lang/String;)V");}
     if(env->ExceptionCheck()){env->ExceptionClear();hudMethod=nullptr;}
 }
 static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
@@ -69,13 +69,13 @@ static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
         if(env->ExceptionCheck())env->ExceptionClear();}
     if(attached)vm->DetachCurrentThread();
 }
-static void diagnostic(const char* report){
+static void diagnostic(unsigned sequence,const char* report){
     if(!vm||!bridgeClass||!inputHudMethod)return;
     JNIEnv* env=nullptr;bool attached=false;
     if(vm->GetEnv((void**)&env,JNI_VERSION_1_6)==JNI_EDETACHED){
         if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;attached=true;
     }
-    if(env){auto str=env->NewStringUTF(report);if(str){env->CallStaticVoidMethod(bridgeClass,inputHudMethod,str);env->DeleteLocalRef(str);}
+    if(env){auto str=env->NewStringUTF(report);if(str){env->CallStaticVoidMethod(bridgeClass,inputHudMethod,jint(sequence),str);env->DeleteLocalRef(str);}
         if(env->ExceptionCheck())env->ExceptionClear();}
     if(attached)vm->DetachCurrentThread();
 }
@@ -560,15 +560,17 @@ static void handsLate(void* self,const void* info){
         fingers(self,0,handClosed(0));fingers(self,1,handClosed(1));
     }
 }
-static void toggleLamp(){
+static bool toggleLamp(){
     // Use the original light state and setter; preserve the original
     // restriction while an incompatible held item is in the right hand.
     int right=1;void* h[]={&right};
-    if(unbox<bool>(invoke(method(dynamiteClass,"InHand",1),nullptr,h)))return;
+    if(unbox<bool>(invoke(method(dynamiteClass,"InHand",1),nullptr,h)))return false;
     auto read=invoke(method(lampClass,"get_Lit",0),nullptr);
-    if(!read)return;
+    if(!read)return false;
     bool on=!unbox<bool>(read);void* a[]={&on};
     invoke(method(lampClass,"Set",1),nullptr,a);
+    auto after=invoke(method(lampClass,"get_Lit",0),nullptr);
+    return after&&unbox<bool>(after)==on;
 }
 static void removeHeadDrop(){
     if(!duck.applied||!alive(duck.head))return;
@@ -925,17 +927,60 @@ static void updated(void* p,const void* info){
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
     Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
     Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
-    static float reportClock=0;static unsigned lastReportBits=~0u,lastAction=0;
-    if(actionEdges)lastAction=actionEdges;
-    reportClock+=dt;
-    if(reportClock>=.25f||lastReportBits!=in.bits||actionEdges){
-        reportClock=0;lastReportBits=in.bits;
-        std::string names;const char* labels[]={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
-        for(unsigned i=0;i<17;i++)if(lastAction&(1u<<i)){if(!names.empty())names+="+";names+=labels[i];}
-        char msg[384];std::snprintf(msg,sizeof(msg),"Native=%05X Unity=%05X XR=%05X merged=%05X\nLast press: %s | L %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f axes=%X active=%d sprint=%d",
-          nativeBits,unityBits,xrBits,in.bits,names.empty()?"none":names.c_str(),left.x,left.y,look.x,look.y,in.lt,in.rt,in.axes,active,sprint);
-        diagnostic(msg);
+    // The scope guard reports after the action branches (including early
+    // exits). Only an actual state readback is described as confirmed.
+    struct DebugState {
+        unsigned last=0,count=0,sourceNative=0,sourceUnity=0,sourceXR=0,seq=0,triggers=0;
+        std::string result[17];float elapsed=0;
+    };
+    static DebugState debug;
+    unsigned triggerNow=(in.lt>.5f?32768u:0u)|(in.rt>.5f?65536u:0u);
+    unsigned debugEdges=actionEdges|(triggerNow&~debug.triggers);
+    debug.triggers=triggerNow;
+    if(debugEdges){
+        debug.last=debugEdges;debug.sourceNative=(nativeBits|menuEdges)&debugEdges;
+        debug.sourceUnity=unityBits&debugEdges;debug.sourceXR=xrBits&debugEdges;
+        if((debugEdges&32768)&&(in.axes&4))debug.sourceNative|=32768;
+        if((debugEdges&65536)&&(in.axes&8))debug.sourceNative|=65536;
+        for(unsigned i=0;i<17;i++)if(debugEdges&(1u<<i)){debug.count++;debug.result[i]="RECEIVED / not yet executed";}
     }
+    if(in.rawSequence!=debug.seq){debug.seq=in.rawSequence;
+        if(in.rawBit&&!(debugEdges&in.rawBit)&&!(in.bits&in.rawBit)){
+            // Key arrived, but no mapped press was retained by this frame.
+            debug.last=in.rawBit;debug.sourceNative=in.rawBit;debug.sourceUnity=debug.sourceXR=0;
+            for(unsigned i=0;i<17;i++)if(in.rawBit&(1u<<i))debug.result[i]="NO NEW EDGE";
+        }
+    }
+    auto result=[&](unsigned bit,const char* label){
+        if(!(debug.last&bit))return;
+        for(unsigned i=0;i<17;i++)if(bit&(1u<<i))debug.result[i]=label;
+    };
+    if(debugEdges&32768)result(32768,"LEFT REACH input > 50%");
+    if(debugEdges&65536)result(65536,"RIGHT REACH input > 50%");
+    debug.elapsed+=dt;
+    auto flush=[&](){
+        if(!debugEdges&&debug.elapsed<.25f)return;
+        debug.elapsed=0;
+        const char* labels[]={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
+        std::string line="Engine: ";
+        if(!debug.last)line+="waiting for button";
+        else{
+            for(unsigned i=0;i<17;i++)if(debug.last&(1u<<i)){
+                unsigned bit=1u<<i;line+=labels[i];line+=" [";
+                line+=(debug.sourceNative&bit)?"Android":(debug.sourceUnity&bit)?"Unity":(debug.sourceXR&bit)?"XR":"axis/unknown";
+                line+="] ";line+=debug.result[i];line+="\n";
+            }
+        }
+        char tail[160];std::snprintf(tail,sizeof(tail),"Engine presses %u | Sprint %s\nL %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f",
+            debug.count,sprint?"ON":"OFF",left.x,left.y,look.x,look.y,in.lt,in.rt);
+        line+="\n";line+=tail;diagnostic(debug.seq,line.c_str());
+    };
+    struct FlushOnExit {decltype(flush)& f;~FlushOnExit(){f();}} onExit{flush};
+    if(changedMode)result(ShareBit,menuMode?"MENU MODE ON":"MENU MODE OFF");
+    if(suppressActions&&!changedMode){
+        for(unsigned bit:{1u,2u,4u,8u,16u,32u})if(debugEdges&bit)result(bit,"BLOCKED / MENU MODE");
+    }
+    if(debugEdges&256)result(256,chord?"MODE CHORD":"UNASSIGNED");
     // Engage the fallback with either stick, stick click or sprint button.
     if(!in.present){
         if(mag(left)>.45f||mag(look)>.45f)bridgeTime+=dt;else bridgeTime=0;
@@ -945,9 +990,14 @@ static void updated(void* p,const void* info){
     if(menuMode){
         endClimb();
         menuScanClock+=dt;
-        if(menuEdges||menuScanClock>=.10f){menuScanClock=0;menuFrame(head,menuEdges);}
+        if(menuEdges||menuScanClock>=.10f){menuScanClock=0;menuFrame(head,menuEdges);
+            if(menuEdges&1)result(1,"MENU confirm requested");
+            if(menuEdges&2)result(2,"MENU cancel requested");
+            for(unsigned bit:{UpBit,DownBit,LeftBit,RightBit})if(menuEdges&bit)result(bit,"MENU navigation requested");
+        }
     }
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
+        for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
     if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32|8))||(actionEdges&(2|4|8|16))||(in.bits&512))){
@@ -958,13 +1008,13 @@ static void updated(void* p,const void* info){
         active=true;nativeMode=in.present;sprint=crouch=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
     }
-    if(!active||chord){previous=in.bits;origUpdate(p,info);return;}
+    if(!active||chord){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
     // Toggle on release of a standalone View press so Menu+View never toggles perspective.
     loadView();
-    if((actionEdges&512)&&!(in.bits&256))viewArmed=true;
+    if((actionEdges&512)&&!(in.bits&256)){viewArmed=true;result(512,"WAITING FOR RELEASE");}
     if(!(in.bits&512)&&((previous|released)&512)){
-        if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();LOG("View: %s",thirdWanted?"third person":"first person");}
+        if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();result(512,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");LOG("View: %s",thirdWanted?"third person":"first person");}
         viewArmed=false;
     }
     // L3/R3 are held modifiers. Each stick controls its own hand while
@@ -972,13 +1022,19 @@ static void updated(void* p,const void* info){
     static bool sprintMoved=false;static float neutralTime=0;
     left=dead(left);look=dead(look);
     bool leftAim=(in.bits&64)!=0,rightAim=(in.bits&128)!=0;
+    if(debugEdges&64)result(64,leftAim?"LEFT HAND AIM active":"LEFT HAND press released");
+    if(debugEdges&128)result(128,rightAim?"RIGHT HAND AIM active":"RIGHT HAND press released");
     if(!suppressActions){
-        if((actionEdges&2)&&!climb.on)setCrouch(p,cap,head,!crouch);
-        if(actionEdges&4)toggleLamp();
+        if(actionEdges&2){
+            if(climb.on)result(2,"BLOCKED / CLIMBING");
+            else if(setCrouch(p,cap,head,!crouch))result(2,crouch?"CROUCH state ON":"CROUCH state OFF");
+            else result(2,"CROUCH / STAND refused");
+        }
+        if(actionEdges&4){bool ok=toggleLamp();result(4,ok?"LAMP state changed":"LAMP refused / unavailable");}
         if((actionEdges&16)&&!climb.on){
             unsigned selected=gripSelection?gripSelection:((in.bits&(64|128))>>6);
-            toggleGrip(selected);
-        }
+            toggleGrip(selected);result(16,selected==0?"SELECT L3 OR R3":!localHands()?"GRIP state set / hands unavailable":selected==3?"BOTH grip state set":selected==1?"LEFT grip state set":"RIGHT grip state set");
+        }else if(actionEdges&16)result(16,"BLOCKED / CLIMBING");
     }
     applyHeadDrop();
     applyGrip();
@@ -994,7 +1050,7 @@ static void updated(void* p,const void* info){
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
     // RB arms sprint; returning the movement stick to neutral after
     // actually moving disarms it. RB is no longer a grip button.
-    if((actionEdges&32)&&!climb.on&&!suppressActions){if(!crouch||setCrouch(p,cap,head,false)){sprint=true;sprintMoved=false;neutralTime=0;}}
+    if((actionEdges&32)&&!suppressActions){if(!climb.on&&(!crouch||setCrouch(p,cap,head,false))){sprint=true;sprintMoved=false;neutralTime=0;result(32,"SPRINT armed");}else result(32,"SPRINT refused");}
     if(sprint){
         if(mag(walking)>.001f){sprintMoved=true;neutralTime=0;}
         else if(sprintMoved&&mag(left)<.001f){neutralTime+=dt;if(neutralTime>=.12f){sprint=false;sprintMoved=false;neutralTime=0;}}
@@ -1011,11 +1067,12 @@ static void updated(void* p,const void* info){
     float speed=crouch?2.2f:sprint?7.5f:4.5f;
     bool jumped=false;
     if(!suppressActions&&!menuMode&&(actionEdges&8)){
-        if(climb.on)endClimb();
-        else if((!crouch||setCrouch(p,cap,head,false))&&!beginClimb(p,body,head,f))LOG("Climb refused: no eligible nearby wall or physics API");
+        if(climb.on){endClimb();result(8,"CLIMB released");}
+        else if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,f))result(8,"CLIMB attached");
+        else{result(8,"CLIMB refused / wall or API");LOG("Climb refused: no eligible nearby wall or physics API");}
     }
     if(climb.on&&!suppressActions&&(actionEdges&1)){
-        Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;
+        Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;result(1,"WALL JUMP requested");
     }
     if(climb.on){
         // Keep both hands on the wall; manual hand offsets are retained for
@@ -1033,7 +1090,12 @@ static void updated(void* p,const void* info){
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
-    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)&&ground(body)&&(!crouch||setCrouch(p,cap,head,false)))v.y=6.26f;
+    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)){
+        if(!sweepMethod)result(1,"JUMP refused / physics API");
+        else if(!ground(body))result(1,"JUMP refused / not grounded");
+        else if(crouch&&!setCrouch(p,cap,head,false))result(1,"JUMP refused / overhead");
+        else{v.y=6.26f;result(1,"JUMP velocity requested");}
+    }
     set(body,"set_linearVelocity",v);
     hand(p,false,head);hand(p,true,head);
     // The latched grips were applied before locomotion, including climbing frames.
