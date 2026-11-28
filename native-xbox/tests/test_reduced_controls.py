@@ -9,8 +9,8 @@ def definition(signature):
     while depth:
         depth+=(s[i]=="{")-(s[i]=="}");i+=1
     return s[start:i]+(";" if signature.startswith("struct ") else "")
-parts=["#include <algorithm>\n#include <cmath>\n#include <cassert>\n#include <cstdio>\nstatic constexpr unsigned RemovedBits=4u|8u|128u;",
-       *[definition(x) for x in ["static bool finite(","static float clamp(","static unsigned retainedButtons(","static unsigned mergedActionEdges(","static unsigned locomotionEdges(","struct PressureChannel","static float handReachResponse(")]]
+parts=["#include <algorithm>\n#include <cmath>\n#include <cassert>\n#include <cstdio>\nstatic constexpr unsigned RemovedBits=4u|8u|128u;\nstatic constexpr float AimOn=.12f,AimOff=.08f;",
+       *[definition(x) for x in ["static bool finite(","static float clamp(","static unsigned retainedButtons(","static unsigned mergedActionEdges(","static bool aimLatched(","static unsigned captureGripChannel(","static unsigned locomotionEdges(","struct PressureChannel","static float handReachResponse(")]]
 parts.append(r"""
 int main(){
     unsigned count=0;
@@ -31,6 +31,14 @@ int main(){
         assert(mergedActionEdges(bit,bit,0,0)==bit);
         assert(mergedActionEdges(0,bit,0,bit)==0);
     }
+    bool left=false,right=false;
+    assert(captureGripChannel(0,false,false,true,left,1)==5);
+    assert(captureGripChannel(0,true,false,true,right,2)==10);
+    assert(captureGripChannel(0,true,true,true,left,1)==4);
+    assert(captureGripChannel(.2f,true,true,false,left,1)==5);
+    assert(captureGripChannel(.10f,true,true,false,left,1)==5);
+    assert(captureGripChannel(.07f,true,true,false,left,1)==4);
+    assert(captureGripChannel(0,false,false,false,right,2)==0);
     PressureChannel p;
     assert(p.update(0,true,false,0,false,true)==1);
     assert(p.update(0,true,false,0,false,false)==0);
