@@ -151,6 +151,8 @@ static void* presentationObject=nullptr;
 static void* presentationCam=nullptr;
 static int originalStereoEye=0;
 static bool stereoEyeChanged=false;
+static void* originalUrpData=nullptr;
+static bool originalUrpXrChanged=false;
 static void* urpCameraDataClass=nullptr;
 static void* xrSettingsClass=nullptr;
 static void* viewTransform=nullptr;
@@ -189,6 +191,9 @@ static void* sweepMethod=nullptr;
 static void* groundCast=nullptr;
 static void* jumpForce=nullptr;
 static float jumpCooldown=0;
+static void* pendingJumpBody=nullptr;
+static float pendingJumpTarget=0,pendingJumpY=0,pendingJumpAge=0;
+static void clearPendingJump(){pendingJumpBody=nullptr;pendingJumpTarget=pendingJumpY=pendingJumpAge=0;}
 static float jumpBuffer=0;
 struct ClimbState {
     bool on=false,gravity=true,mantle=false;
@@ -315,10 +320,14 @@ static void restoreCameraPosition(){
     }
     viewMoved=false;
 }
+static void restoreOriginalEye(){
+    if(stereoEyeChanged&&alive(baseCam))set(baseCam,"set_stereoTargetEye",originalStereoEye);
+    if(originalUrpXrChanged&&alive(originalUrpData))set(originalUrpData,"set_allowXRRendering",true);
+    stereoEyeChanged=originalUrpXrChanged=false;originalUrpData=nullptr;
+}
 static void destroyThird(){
     if(alive(presentationCam))set(presentationCam,"set_enabled",false);
-    if(stereoEyeChanged&&alive(baseCam))set(baseCam,"set_stereoTargetEye",originalStereoEye);
-    stereoEyeChanged=false;
+    restoreOriginalEye();
     if(alive(presentationObject)){void* a[]={presentationObject};invoke(method(objectClass,"Destroy",1),nullptr,a);}
     presentationObject=nullptr;presentationCam=nullptr;
     restoreCameraPosition();
@@ -446,6 +455,20 @@ static bool presentFrom(void* original,void* head,Vec3 offset,int mask){
             // stereo output after the replacement is fully configured.
             stereoEyeChanged=true;
             if(!checkedSet(original,"set_stereoTargetEye",0)||get<int>(original,"get_stereoTargetEye",-1)!=0)return false;
+            // URP can independently decide whether a camera participates in XR.
+            // Change only a verified existing setting, never add data to the rig.
+            if(urpCameraDataClass){
+                auto go=call(original,"get_gameObject");
+                auto getComponent=exact(gameObjectClass,"GetComponent",{"System.Type"});
+                auto urpType=api.type_get_object(api.class_get_type(urpCameraDataClass));
+                if(go&&getComponent&&urpType){
+                    void* ua[]={urpType};auto data=invoke(getComponent,go,ua);
+                    if(alive(data)&&get<bool>(data,"get_allowXRRendering")){
+                        originalUrpData=data;originalUrpXrChanged=true;
+                        if(!checkedSet(data,"set_allowXRRendering",false))return false;
+                    }
+                }
+            }
         }
         LOG("VIEW physical camera enabled, XR=%d",xrActive);
     }
@@ -481,7 +504,7 @@ static void renderView(void* head,float dt,bool advance){
     }
     if(length(viewSafe)<.02f){
         if(alive(presentationCam))set(presentationCam,"set_enabled",false);
-        if(stereoEyeChanged){set(original,"set_stereoTargetEye",originalStereoEye);stereoEyeChanged=false;}
+        restoreOriginalEye();
         viewStatus("THIRD PERSON / CLOSE TO WALL");return;
     }
     if(!alive(presentationCam)&&!createPresentation(original)){
@@ -686,7 +709,7 @@ static bool writeVelocity(void* body,Vec3 v){
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
-    endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;
+    endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;clearPendingJump();
     // Restore geometry before reinitializing the original locomotion.
     if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
     if(active&&(neutralize||reinitialize)&&alive(p)){
@@ -1557,6 +1580,26 @@ static void updated(void* p,const void* info){
     if(!readVelocity(body,v)){failedVelocity();return;}
     bool jumped=false;float queuedImpulse=0;
     jumpCooldown=std::max(0.f,jumpCooldown-dt);
+    if(pendingJumpBody){
+        if(pendingJumpBody!=body||climb.on||suppressActions)clearPendingJump();
+        else{
+            pendingJumpAge+=dt;
+            auto pos=call(body,"get_position");
+            if(!pos){clearPendingJump();}
+            else{
+                float rise=unbox<Vec3>(pos).y-pendingJumpY;
+                if(v.y>.5f||rise>.05f){LOG("JUMP physics verified: vy=%.3f rise=%.3f",v.y,rise);clearPendingJump();}
+                else if(pendingJumpAge>=.12f){
+                    // Only retry once, while still standing at the original height.
+                    // Never apply a second airborne impulse or bypass game locks.
+                    if(std::abs(rise)<.05f&&std::abs(v.y)<.5f&&get<bool>(body,"get_useGravity")&&!(get<int>(body,"get_constraints")&4)&&ground(p,body,cap)){
+                        v.y=pendingJumpTarget;jumped=true;LOG("JUMP physics impulse had no observed rise; single grounded velocity fallback");
+                    }else LOG("JUMP physics verification inconclusive; no retry");
+                    clearPendingJump();
+                }
+            }
+        }
+    }
     if(climb.on&&(motionEdges&2)){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
     }
@@ -1608,10 +1651,15 @@ static void updated(void* p,const void* info){
         }
     }
     if(!writeVelocity(body,v)){failedVelocity();return;}velocityFailures=0;
-    if(queuedImpulse>0&&!applyJumpImpulse(body,queuedImpulse)){
-        v.y+=queuedImpulse;
-        if(!writeVelocity(body,v)){failedVelocity();return;}
-        LOG("JUMP AddForce unavailable at runtime; used velocity fallback");
+    if(queuedImpulse>0){
+        if(!applyJumpImpulse(body,queuedImpulse)){
+            v.y+=queuedImpulse;
+            if(!writeVelocity(body,v)){failedVelocity();return;}
+            LOG("JUMP AddForce unavailable at runtime; used velocity fallback");
+        }else{
+            auto pos=call(body,"get_position");
+            if(pos){auto at=unbox<Vec3>(pos);if(validVelocity(at)){pendingJumpBody=body;pendingJumpY=at.y;pendingJumpTarget=v.y+queuedImpulse;pendingJumpAge=0;}}
+        }
     }
     if(jumped)LOG("JUMP requested, immediate vy=%.3f",get<Vec3>(body,"get_linearVelocity").y);
     {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
