@@ -46,6 +46,16 @@ jobs:
           curl --fail --location --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o work/apktool.jar
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/jmpews/Dobby.git work/dobby
           git -C work/dobby rev-parse HEAD
+      - name: Fix Dobby ELF assembler compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/dobby/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm')
+          s = p.read_text()
+          old = 'adrp TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGE\nadd TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF\nblr TMP_REG_0'
+          assert old in s, 'Dobby source changed'
+          p.write_text(s.replace(old, 'bl cdecl(common_closure_bridge_handler)'))
+          PY
       - name: Compile ARM64 native library
         run: |
           cmake -S native-xbox -B work/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DDOBBY_DIR="$PWD/work/dobby"
