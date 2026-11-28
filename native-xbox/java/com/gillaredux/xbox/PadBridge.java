@@ -20,7 +20,7 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static final String BUILD="XBOX CONTROL 06";
+    private static final String BUILD="XBOX CONTROL 07";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
@@ -213,8 +213,23 @@ public final class PadBridge {
         int index=Integer.numberOfTrailingZeros(bit);
         return index<names.length?names[index]:"unknown";
     }
+    private static String lastViewStatus="FIRST PERSON";
     public static synchronized void inputHud(int sequence,String report){
         engineSequence=sequence;engineReport=report;lastEngineReport=android.os.SystemClock.elapsedRealtime();scheduleDiagnostic();
+        int at=report.lastIndexOf("\nView: ");
+        if(at>=0){
+            String state=report.substring(at+7).trim();
+            if(!state.equals(lastViewStatus)){
+                lastViewStatus=state;
+                Activity a=activity.get();
+                if(a!=null)uiHandler.post(()->{
+                    if(!a.isFinishing()&&!a.isDestroyed()){
+                        try{android.widget.Toast.makeText(a,"View: "+state,android.widget.Toast.LENGTH_LONG).show();}
+                        catch(RuntimeException ignored){}
+                    }
+                });
+            }
+        }
     }
     private static synchronized void scheduleDiagnostic(){
         Activity a=activity.get();if(a==null||reportPosted)return;

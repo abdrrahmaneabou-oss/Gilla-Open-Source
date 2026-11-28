@@ -51,8 +51,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
-    if(rising&4){
-        // Capture the trigger selection at X-down, not at a later Unity frame.
+    if(rising&1){
+        // Capture the trigger selection at A-down, not at a later Unity frame.
         // Bits 2/3 record which analog channels were actually provided.
         pendingGripSelection=reachSelection(lt,rt)|((unsigned(axes)&12u));
     }
@@ -173,6 +173,8 @@ static void* lookRotation=nullptr;
 static void* climbRay=nullptr;
 static void* hitClass=nullptr;
 static void* sweepMethod=nullptr;
+static void* groundCast=nullptr;
+static float jumpBuffer=0;
 struct ClimbState {
     bool on=false,gravity=true,mantle=false;
     void* body=nullptr;
@@ -646,19 +648,55 @@ static void applyPitch(void* head){
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
-    endClimb();restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();
+    endClimb();restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
     if(cap&&colliderSaved){set(cap,"set_isTrigger",origTrigger);set(cap,"set_enabled",origEnabled);}
     call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=false;LOG("Original locomotion restored");
 }
-static bool ground(void* body){
-    // Rigidbody.SweepTest(direction, out RaycastHit, maxDistance, QueryTriggerInteraction)
-    // Large, aligned storage for the Unity 6 RaycastHit value type (no fixed field offsets).
-    alignas(16) unsigned char hit[128]={};Vec3 down{0,-1,0};float distance=.14f;int ignore=1;
-    void* a[]={&down,hit,&distance,&ignore};
-    return sweepMethod&&unbox<bool>(invoke(sweepMethod,body,a));
+struct Bounds3 {Vec3 center,extents;};
+static bool colliderBounds(void* collider,Bounds3& out){
+    auto b=call(collider,"get_bounds");if(!b)return false;
+    out=unbox<Bounds3>(b);
+    return finite(out.center.y)&&finite(out.extents.y)&&out.extents.y>.001f&&out.extents.y<20.f;
+}
+static bool supportHit(void* p,void* body,unsigned char* storage){
+    if(!hitClass||!api.value_box)return false;
+    auto hit=api.value_box(hitClass,storage);if(!hit)return false;
+    if(get<Vec3>(hit,"get_normal").y<.5f)return false;
+    auto collider=call(hit,"get_collider");
+    if(!alive(collider)||call(collider,"get_attachedRigidbody")==body)return false;
+    auto root=transform(p),tr=transform(collider);
+    for(int i=0;i<32&&alive(tr);i++,tr=call(tr,"get_parent"))if(tr==root)return false;
+    return true;
+}
+static bool ground(void* p,void* body,void* cap){
+    Bounds3 b;Vec3 down{0,-1,0};int ignore=1;
+    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34;
+    if(!mask)mask=~0x1F34;
+    if(colliderBounds(cap,b)){
+        float radius=clamp(std::min(b.extents.x,b.extents.z)*.65f,.04f,.20f);
+        Vec3 origin{b.center.x,b.center.y-b.extents.y+radius+.10f,b.center.z};
+        float range=.30f;alignas(16) unsigned char hit[128]={};
+        if(groundCast){
+            void* a[]={&origin,&radius,&down,hit,&range,&mask,&ignore};
+            if(unbox<bool>(invoke(groundCast,nullptr,a))&&supportHit(p,body,hit))return true;
+        }
+        if(climbRay){
+            for(Vec3 off:{Vec3{},Vec3{radius,0,0},Vec3{-radius,0,0},Vec3{0,0,radius},Vec3{0,0,-radius}}){
+                Vec3 start=origin+off;start.y-=radius;float dist=.30f;
+                std::memset(hit,0,sizeof(hit));void* a[]={&start,&down,hit,&dist,&mask,&ignore};
+                if(unbox<bool>(invoke(climbRay,nullptr,a))&&supportHit(p,body,hit))return true;
+            }
+        }
+    }
+    if(sweepMethod){
+        alignas(16) unsigned char hit[128]={};float dist=.20f;
+        void* a[]={&down,hit,&dist,&ignore};
+        if(unbox<bool>(invoke(sweepMethod,body,a))&&supportHit(p,body,hit))return true;
+    }
+    return false;
 }
 // Remaining fraction of the stick input after the hand reaches a limit.
 // The camera receives only the overflow, including a partial boundary frame.
@@ -743,7 +781,7 @@ static bool toggleLamp(){
     return after&&unbox<bool>(after)==on;
 }
 // Simulate a lower tracked head, independent of capsule shrink capacity.
-static constexpr float CrouchDrop=.42f;
+static constexpr float CrouchDrop=.18f;
 static void removeHeadDrop(){
     if(!duck.applied||!alive(duck.head))return;
     // Restore the exact saved standing pose before original head tracking,
@@ -812,38 +850,46 @@ static bool setCrouch(void* p,void* cap,void* head,bool wanted){
         if(!canStand(p)){LOG("Stand refused: overhead obstruction");return false;}
         restoreCrouch();LOG("Stand: original head and capsule restored");return true;
     }
-    if(!alive(head)){LOG("Crouch refused: no tracked head");return false;}
-    duck=CrouchState{};
-    duck.head=head;duck.baseHead=get<Vec3>(head,"get_localPosition");
-    duck.drop=CrouchDrop;duck.localDrop={0,-duck.drop,0};
+    if(!alive(head)||!alive(cap))return false;
+    // Never move a head which also owns the body support geometry.
+    for(void* obj:{transform(cap),transform(field<void*>(p,"playerRigidBody"))}){
+        for(int i=0;i<32&&alive(obj);i++,obj=call(obj,"get_parent"))
+            if(obj==head){LOG("Crouch refused: head owns body support");return false;}
+    }
+    Bounds3 support,headBounds;
+    if(!colliderBounds(cap,support)||!colliderBounds(field<void*>(p,"headCollider"),headBounds)){
+        LOG("Crouch refused: cannot verify support bounds");return false;
+    }
+    float floor=support.center.y-support.extents.y;
+    float headBottom=headBounds.center.y-headBounds.extents.y;
+    float drop=clamp(headBottom-floor-.12f,0,CrouchDrop);
+    if(drop<.035f){LOG("Crouch refused: insufficient safe head clearance");return false;}
+    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34;
+    if(!mask)mask=~0x1F34;
+    Vec3 down{0,-1,0};int ignore=1;
+    if(cameraCast){
+        float radius=clamp(std::min({headBounds.extents.x,headBounds.extents.y,headBounds.extents.z})*.85f,.025f,.4f);
+        float distance=drop+.035f;
+        void* a[]={&headBounds.center,&radius,&down,&distance,&mask,&ignore};
+        auto answer=invoke(cameraCast,nullptr,a);
+        if(!answer||unbox<bool>(answer)){LOG("Crouch refused: downward clearance");return false;}
+    }else if(menuRay){
+        Vec3 origin{headBounds.center.x,headBottom+.025f,headBounds.center.z};float distance=drop+.06f;
+        void* a[]={&origin,&down,&distance,&mask,&ignore};
+        auto answer=invoke(menuRay,nullptr,a);
+        if(!answer||unbox<bool>(answer))return false;
+    }else return false;
+    duck=CrouchState{};duck.head=head;duck.baseHead=get<Vec3>(head,"get_localPosition");
+    duck.drop=drop;duck.localDrop={0,-drop,0};
     auto parent=call(head,"get_parent");
     if(alive(parent)){
-        void* a[]={&duck.localDrop};
-        auto converted=call(parent,"InverseTransformVector",1,a);
-        if(converted)duck.localDrop=unbox<Vec3>(converted,duck.localDrop);
-    }
-    // A short or spherical capsule may not have any legal height reduction.
-    // Do not refuse head crouch in that case and never reduce its radius.
-    // Avoid resizing a capsule attached to the lowered head hierarchy.
-    if(alive(cap)&&get<int>(cap,"get_direction",-1)==1){
-        auto tr=transform(cap);bool followsHead=false;
-        for(auto t=tr;t;t=call(t,"get_parent")){if(t==head){followsHead=true;break;}}
-        float h=get<float>(cap,"get_height"),r=get<float>(cap,"get_radius");
-        Vec3 scale=get<Vec3>(tr,"get_lossyScale",{1,1,1});
-        float sy=std::max(.01f,std::abs(scale.y));
-        float reduction=std::min(duck.drop/sy,std::max(0.f,h-2*r));
-        if(!followsHead&&h>0&&r>0&&reduction>.001f){
-            duck.cap=cap;duck.height=h;duck.center=get<Vec3>(cap,"get_center");
-            set(cap,"set_height",h-reduction);
-            // Read back the actual reduction in case Unity clamps the height.
-            duck.capReduction=clamp(h-get<float>(cap,"get_height",h),0,reduction);
-            duck.capChanged=duck.capReduction>.0001f;
-            if(duck.capChanged){Vec3 center=duck.center;center.y-=duck.capReduction*.5f;set(cap,"set_center",center);}
-        }
+        void* a[]={&duck.localDrop};auto converted=call(parent,"InverseTransformVector",1,a);
+        if(!converted){duck=CrouchState{};return false;}
+        duck.localDrop=unbox<Vec3>(converted,duck.localDrop);
     }
     crouch=true;sprint=false;sprintMoved=false;sprintNeutralTime=0;
     applyHeadDrop();
-    LOG("Crouch: head drop %.3f m, capsule reduction %.3f (local)",duck.drop,duck.capReduction);
+    LOG("Crouch: head drop %.3f m, body support unchanged",duck.drop);
     return true;
 }
 static Vec3 cross(Vec3 a,Vec3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
@@ -1071,7 +1117,7 @@ static void hand(void* p,bool right,void* head){
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;jumpBuffer=0;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     unsigned gripSelection=0,menuEdges=0,released=0;
     Pad in=readFrame(menuEdges,released,gripSelection);
     const unsigned queuedNative=menuEdges;
@@ -1200,7 +1246,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 06 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 07 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         diagnostic(debug.seq,line.c_str());
@@ -1260,21 +1306,21 @@ static void updated(void* p,const void* info){
     if(debugEdges&32)result(32,"UNASSIGNED");
     if(debugEdges&64&&leftAim)result(64,"SPRINT refused / LEFT HAND AIM");
     if(!suppressActions){
-        if(actionEdges&2){
-            if(climb.on)result(2,"BLOCKED / CLIMBING");
-            else if(setCrouch(p,cap,head,!crouch))result(2,crouch?"CROUCH 42cm":"STAND original pose restored");
-            else result(2,"CROUCH / STAND refused");
+        if(actionEdges&4){
+            if(climb.on)result(4,"BLOCKED / CLIMBING");
+            else if(setCrouch(p,cap,head,!crouch))result(4,crouch?"CROUCH / support unchanged":"STAND original pose restored");
+            else result(4,"CROUCH / STAND refused; see log");
         }
         if(actionEdges&16){bool ok=toggleLamp();result(16,ok?"LAMP state changed":"LAMP refused / unavailable");}
-        if((actionEdges&4)&&!climb.on){
+        if((actionEdges&1)&&!climb.on){
             unsigned selected=(leftAim?1u:0u)|(rightAim?2u:0u);
             // Prefer the atomic Android trigger snapshot for channels that
-            // were actually observed at the moment X was pressed.
+            // were actually observed at the moment A was pressed.
             if(gripSelection&4)selected=(selected&~1u)|(gripSelection&1u);
             if(gripSelection&8)selected=(selected&~2u)|(gripSelection&2u);
             toggleGrip(selected);
-            result(4,selected==0?"HOLD LT OR RT":!localHands()?"GRIP state set / hands unavailable":selected==3?"BOTH grip state set":selected==1?"LEFT grip state set":"RIGHT grip state set");
-        }else if(actionEdges&4)result(4,"BLOCKED / CLIMBING");
+            result(1,selected==0?"HOLD LT OR RT":!localHands()?"GRIP state set / hands unavailable":selected==3?"BOTH grip state set":selected==1?"LEFT grip state set":"RIGHT grip state set");
+        }else if(actionEdges&1)result(1,"BLOCKED / CLIMBING");
     }
     applyHeadDrop();
     applyGrip();
@@ -1316,8 +1362,8 @@ static void updated(void* p,const void* info){
         else if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,f)){sprint=false;sprintMoved=false;sprintNeutralTime=0;result(8,"CLIMB attached");}
         else{result(8,"CLIMB refused / wall or API");LOG("Climb refused: no eligible nearby wall or physics API");}
     }
-    if(climb.on&&!suppressActions&&(actionEdges&1)){
-        Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;result(1,"WALL JUMP requested");
+    if(climb.on&&!suppressActions&&(actionEdges&2)){
+        Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;jumpBuffer=0;result(2,"WALL JUMP requested");
     }
     if(climb.on){
         // Keep both hands on the wall; manual hand offsets are retained for
@@ -1335,13 +1381,25 @@ static void updated(void* p,const void* info){
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     float step=1.f-std::exp(-dt*(sprint?12.f:22.f));
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
-    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)){
-        if(!sweepMethod)result(1,"JUMP refused / physics API");
-        else if(!ground(body))result(1,"JUMP refused / not grounded");
-        else if(crouch&&!setCrouch(p,cap,head,false))result(1,"JUMP refused / overhead");
-        else{v.y=6.26f;result(1,"JUMP velocity requested");}
+    if(suppressActions||menuMode||climb.on)jumpBuffer=0;
+    else if(!jumped&&(actionEdges&2))jumpBuffer=.16f;
+    if(jumpBuffer>0&&!jumped){
+        if(v.y<=.5f&&ground(p,body,cap)){
+            jumpBuffer=0;
+            if(crouch&&!setCrouch(p,cap,head,false)){result(2,"JUMP refused / overhead");}
+            else{
+                Vec3 gravity=unbox<Vec3>(invoke(method(physicsClass,"get_gravity",0),nullptr),{0,-7.6f,0});
+                v.y=std::sqrt(2.f*clamp(std::abs(gravity.y),1.f,20.f)*2.f);
+                jumped=true;result(2,"JUMP velocity requested");
+                LOG("JUMP requested vy=%.3f gravity=%.3f constraints=%d useGravity=%d",v.y,gravity.y,get<int>(body,"get_constraints"),get<bool>(body,"get_useGravity"));
+            }
+        }else{
+            jumpBuffer=std::max(0.f,jumpBuffer-dt);
+            if(jumpBuffer<=0){result(2,"JUMP refused / support not verified");LOG("JUMP no support; sphere=%d ray=%d sweep=%d vy=%.3f",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y);}
+        }
     }
     set(body,"set_linearVelocity",v);
+    if(jumped)LOG("JUMP velocity readback %.3f",get<Vec3>(body,"get_linearVelocity").y);
     hand(p,false,head);hand(p,true,head);
     // The latched grips were applied before locomotion, including climbing frames.
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
@@ -1456,6 +1514,7 @@ static void install(){
         lookRotation=exact(klass("UnityEngine","Quaternion"),"LookRotation",{"UnityEngine.Vector3","UnityEngine.Vector3"});
         hitClass=klass("UnityEngine","RaycastHit");
         climbRay=exact(physicsClass,"Raycast",{"UnityEngine.Vector3","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
+        groundCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         sweepMethod=exact(klass("UnityEngine","Rigidbody"),"SweepTest",{"UnityEngine.Vector3","UnityEngine.RaycastHit&","System.Single","UnityEngine.QueryTriggerInteraction"});
         if(!climbRay||!sweepMethod||!hitClass||!api.value_box)LOG("Climb unavailable: exact physics API missing");
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
@@ -1476,5 +1535,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 06 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 07 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
