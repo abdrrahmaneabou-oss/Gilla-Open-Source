@@ -1286,10 +1286,10 @@ static void updated(void* p,const void* info){
     }
     if(!active||chord){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
-    // Toggle immediately on a queued press; release is not required.
-    // Menu held first still preserves the Menu+View deactivation chord.
+    // RB alone toggles perspective on a queued press. View and R3 no
+    // longer toggle the camera; Menu+View retains its existing chord.
     loadView();
-    unsigned viewEdges=actionEdges&(512u|128u);
+    unsigned viewEdges=actionEdges&32u;
     if(viewEdges&&!suppressActions&&!(in.bits&256)&&!chord){
         thirdWanted=!thirdWanted;saveView();
         result(viewEdges,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");
@@ -1302,8 +1302,8 @@ static void updated(void* p,const void* info){
     aimRightHeld=aimLatched(in.rt,aimRightHeld);
     bool leftAim=aimLeftHeld&&!climb.on&&!suppressActions;
     bool rightAim=aimRightHeld&&!climb.on&&!suppressActions;
-    // R3 is a temporary alternate perspective button for the View test.
-    if(debugEdges&32)result(32,"UNASSIGNED");
+    if(debugEdges&128)result(128,"UNASSIGNED");
+    if(debugEdges&512)result(512,chord?"MODE CHORD":"UNASSIGNED");
     if(debugEdges&64&&leftAim)result(64,"SPRINT refused / LEFT HAND AIM");
     if(!suppressActions){
         if(actionEdges&4){
