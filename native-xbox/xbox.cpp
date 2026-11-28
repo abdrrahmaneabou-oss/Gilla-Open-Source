@@ -24,7 +24,10 @@ struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0,r
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
-static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|512;
+static constexpr unsigned QueuedBits=MenuBits|4|8|16|32|64|512;
+static constexpr float AimOn=.12f,AimOff=.08f;
+static bool aimLatched(float v,bool was){return v>=(was?AimOff:AimOn);}
+static unsigned reachSelection(float lt,float rt){return (lt>=AimOn?1u:0u)|(rt>=AimOn?2u:0u);}
 static unsigned pendingReleased=0;
 static unsigned pendingGripSelection=0;
 static unsigned pendingMenuEdges=0;
@@ -45,7 +48,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
-    if(rising&16)pendingGripSelection=(unsigned(bits)&(64|128))>>6;
+    if(rising&4){
+        // Capture the trigger selection at X-down, not at a later Unity frame.
+        // Bits 2/3 record which analog channels were actually provided.
+        pendingGripSelection=reachSelection(lt,rt)|((unsigned(axes)&12u));
+    }
     input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known)};
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
@@ -154,7 +161,9 @@ static HandAim aims[2];
 static constexpr float HandYawLimit=65.f,HandPitchLimit=55.f;
 static constexpr float HandYawRate=115.f,HandPitchRate=100.f;
 static constexpr float Rad=.017453292519943295f;
-static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};}
+static bool aimLeftHeld=false,aimRightHeld=false,sprintMoved=false;
+static float sprintNeutralTime=0;
+static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};aimLeftHeld=aimRightHeld=sprintMoved=false;sprintNeutralTime=0;}
 static void* lookRotation=nullptr;
 static void* climbRay=nullptr;
 static void* hitClass=nullptr;
@@ -1015,8 +1024,8 @@ static void updated(void* p,const void* info){
         if(!(debug.last&bit))return;
         for(unsigned i=0;i<17;i++)if(bit&(1u<<i))debug.result[i]=label;
     };
-    if(debugEdges&32768)result(32768,"LEFT REACH input > 50%");
-    if(debugEdges&65536)result(65536,"RIGHT REACH input > 50%");
+    if(debugEdges&32768)result(32768,"LEFT REACH + AIM input");
+    if(debugEdges&65536)result(65536,"RIGHT REACH + AIM input");
     // Real monotonic wall time, not clamped gameplay deltaTime. Count
     // Unity frames between completed updates; fallback is labelled update Hz.
     using Clock=std::chrono::steady_clock;
@@ -1053,7 +1062,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("RECOVERY 05 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 06 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         diagnostic(debug.seq,line.c_str());
@@ -1083,7 +1092,7 @@ static void updated(void* p,const void* info){
         for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32|8))||(actionEdges&(2|4|8|16))||(in.bits&512))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|8))||(actionEdges&(2|4|8|16|64))||(in.bits&512))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -1100,24 +1109,32 @@ static void updated(void* p,const void* info){
         if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();result(512,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");LOG("View: %s",thirdWanted?"third person":"first person");}
         viewArmed=false;
     }
-    // L3/R3 are held modifiers. Each stick controls its own hand while
-    // pressed, then resumes movement/camera immediately when released.
-    static bool sprintMoved=false;static float neutralTime=0;
+    // Trigger-held aim: each trigger changes only its corresponding stick.
+    // A small hysteresis prevents switching on/off around the resting value.
     left=dead(left);look=dead(look);
-    bool leftAim=(in.bits&64)!=0,rightAim=(in.bits&128)!=0;
-    if(debugEdges&64)result(64,leftAim?"LEFT HAND AIM active":"LEFT HAND press released");
-    if(debugEdges&128)result(128,rightAim?"RIGHT HAND AIM active":"RIGHT HAND press released");
+    aimLeftHeld=aimLatched(in.lt,aimLeftHeld);
+    aimRightHeld=aimLatched(in.rt,aimRightHeld);
+    bool leftAim=aimLeftHeld&&!climb.on&&!suppressActions;
+    bool rightAim=aimRightHeld&&!climb.on&&!suppressActions;
+    if(debugEdges&128)result(128,"UNASSIGNED");
+    if(debugEdges&32)result(32,"UNASSIGNED");
+    if(debugEdges&64&&leftAim)result(64,"SPRINT refused / LEFT HAND AIM");
     if(!suppressActions){
         if(actionEdges&2){
             if(climb.on)result(2,"BLOCKED / CLIMBING");
             else if(setCrouch(p,cap,head,!crouch))result(2,crouch?"CROUCH state ON":"CROUCH state OFF");
             else result(2,"CROUCH / STAND refused");
         }
-        if(actionEdges&4){bool ok=toggleLamp();result(4,ok?"LAMP state changed":"LAMP refused / unavailable");}
-        if((actionEdges&16)&&!climb.on){
-            unsigned selected=gripSelection?gripSelection:((in.bits&(64|128))>>6);
-            toggleGrip(selected);result(16,selected==0?"SELECT L3 OR R3":!localHands()?"GRIP state set / hands unavailable":selected==3?"BOTH grip state set":selected==1?"LEFT grip state set":"RIGHT grip state set");
-        }else if(actionEdges&16)result(16,"BLOCKED / CLIMBING");
+        if(actionEdges&16){bool ok=toggleLamp();result(16,ok?"LAMP state changed":"LAMP refused / unavailable");}
+        if((actionEdges&4)&&!climb.on){
+            unsigned selected=(leftAim?1u:0u)|(rightAim?2u:0u);
+            // Prefer the atomic Android trigger snapshot for channels that
+            // were actually observed at the moment X was pressed.
+            if(gripSelection&4)selected=(selected&~1u)|(gripSelection&1u);
+            if(gripSelection&8)selected=(selected&~2u)|(gripSelection&2u);
+            toggleGrip(selected);
+            result(4,selected==0?"HOLD LT OR RT":!localHands()?"GRIP state set / hands unavailable":selected==3?"BOTH grip state set":selected==1?"LEFT grip state set":"RIGHT grip state set");
+        }else if(actionEdges&4)result(4,"BLOCKED / CLIMBING");
     }
     applyHeadDrop();
     applyGrip();
@@ -1131,13 +1148,18 @@ static void updated(void* p,const void* info){
     if(std::abs(camera.x)<.001f)camera.x=overflow.x;
     if(std::abs(camera.y)<.001f)camera.y=overflow.y;
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
-    // RB arms sprint; returning the movement stick to neutral after
-    // actually moving disarms it. RB is no longer a grip button.
-    if((actionEdges&32)&&!suppressActions){if(!climb.on&&(!crouch||setCrouch(p,cap,head,false))){sprint=true;sprintMoved=false;neutralTime=0;result(32,"SPRINT armed");}else result(32,"SPRINT refused");}
+    // L3 arms sprint on click (including a click shorter than a frame).
+    // No need to keep the stick physically pressed while moving.
+    if(leftAim||climb.on||suppressActions){sprint=false;sprintMoved=false;sprintNeutralTime=0;}
+    if((actionEdges&64)&&!suppressActions){
+        if(!leftAim&&!climb.on&&(!crouch||setCrouch(p,cap,head,false))){
+            sprint=true;sprintMoved=false;sprintNeutralTime=0;result(64,"SPRINT armed");
+        }else result(64,"SPRINT refused / AIM, CLIMB or CROUCH");
+    }
     if(sprint){
-        if(mag(walking)>.001f){sprintMoved=true;neutralTime=0;}
-        else if(sprintMoved&&mag(left)<.001f){neutralTime+=dt;if(neutralTime>=.12f){sprint=false;sprintMoved=false;neutralTime=0;}}
-    }else{sprintMoved=false;neutralTime=0;}
+        if(mag(walking)>.001f){sprintMoved=true;sprintNeutralTime=0;result(64,"SPRINT moving");}
+        else if(sprintMoved){sprintNeutralTime+=dt;if(sprintNeutralTime>=.12f){sprint=false;sprintMoved=false;sprintNeutralTime=0;result(64,"SPRINT ended / neutral");}}
+    }else{sprintMoved=false;sprintNeutralTime=0;}
     if(std::abs(camera.x)>.001f){
         float turn=camera.x*YawRate*dt;
         void* a[]={&turn};call(p,"Turn",1,a);
@@ -1151,7 +1173,7 @@ static void updated(void* p,const void* info){
     bool jumped=false;
     if(!suppressActions&&!menuMode&&(actionEdges&8)){
         if(climb.on){endClimb();result(8,"CLIMB released");}
-        else if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,f))result(8,"CLIMB attached");
+        else if((!crouch||setCrouch(p,cap,head,false))&&beginClimb(p,body,head,f)){sprint=false;sprintMoved=false;sprintNeutralTime=0;result(8,"CLIMB attached");}
         else{result(8,"CLIMB refused / wall or API");LOG("Climb refused: no eligible nearby wall or physics API");}
     }
     if(climb.on&&!suppressActions&&(actionEdges&1)){
@@ -1159,7 +1181,7 @@ static void updated(void* p,const void* info){
     }
     if(climb.on){
         // Keep both hands on the wall; manual hand offsets are retained for
-        // resuming ordinary gameplay. L3 means no left-stick climb movement.
+        // resuming ordinary gameplay. Automatic climbing keeps both sticks in walk/look roles.
         if(!climb.mantle)climb.timeout+=dt;
         Vec3 climbingVelocity{};
         if(climbVelocity(p,body,cap,head,walking,dt,climbingVelocity)){
@@ -1314,5 +1336,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX RECOVERY 05 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 06 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
