@@ -1,2 +1,2 @@
-Build CONTROL 16 SPEED CALIBRATION — walk and sprint +50% only
-Delta base run: 46189562633
+Build CONTROL 17 ANALOG STABILITY — previously committed fixes only; preserve intended stick overflow and speed
+Delta base run: 46189816856
