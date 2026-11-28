@@ -22,7 +22,8 @@ struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0; bool present=fa
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
-static constexpr unsigned QueuedBits=MenuBits|8|32;
+static constexpr unsigned QueuedBits=MenuBits|4|8|16|32;
+static unsigned pendingGripSelection=0;
 static unsigned pendingMenuEdges=0;
 static JavaVM* vm=nullptr;
 static jclass bridgeClass=nullptr;
@@ -32,7 +33,7 @@ static float menuScanClock=0;
 static int chosenId=0;
 
 static std::mutex lock;
-static unsigned takeMenuEdges(){std::lock_guard<std::mutex> g(lock);auto e=pendingMenuEdges;pendingMenuEdges=0;return e;}
+static unsigned takeMenuEdges(unsigned& selected){std::lock_guard<std::mutex> g(lock);auto e=pendingMenuEdges;pendingMenuEdges=0;selected=pendingGripSelection;pendingGripSelection=0;return e;}
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
@@ -40,10 +41,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeMotio
     std::lock_guard<std::mutex> g(lock);input.x=clamp(x,-1,1);input.y=clamp(y,-1,1);input.rx=clamp(rx,-1,1);input.ry=clamp(ry,-1,1);input.lt=clamp(lt,0,1);input.rt=clamp(rt,0,1);input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeButtons(JNIEnv*,jclass,jint bits){
-    std::lock_guard<std::mutex> g(lock);pendingMenuEdges|=(unsigned(bits)&~input.bits)&QueuedBits;input.bits=bits;input.present=true;
+    std::lock_guard<std::mutex> g(lock);
+    unsigned rising=unsigned(bits)&~input.bits;
+    pendingMenuEdges|=rising&QueuedBits;
+    if(rising&16)pendingGripSelection=(unsigned(bits)&(64|128))>>6;
+    input.bits=bits;input.present=true;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
-    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;
+    std::lock_guard<std::mutex> g(lock);input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeUiInit(JNIEnv* env,jclass cls){
@@ -152,10 +157,24 @@ static void endClimb();
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
-static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr;
+static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
+using GripRead=bool(*)(int,bool,const void*);
+static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
 static bool active=false,nativeMode=false,manualOff=false,sprint=false,crouch=false;
 static bool origTrigger=false,origEnabled=false,colliderSaved=false;
+static unsigned closedHands=0;
+static void* dynamiteClass=nullptr;
+struct CrouchState {
+    void* cap=nullptr;
+    void* head=nullptr;
+    float height=0,drop=0;
+    Vec3 center{},baseHead{},lastHead{};
+    bool applied=false;
+};
+static CrouchState duck;
+static void restoreCrouch();
+static void resetGrip();
 static void* localPlayer=nullptr;
 static unsigned previous=0;
 static float pitch=0,bridgeTime=0;
@@ -443,12 +462,12 @@ static void applyPitch(void* head){
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
-    endClimb();destroyThird();viewArmed=false;resetHands();
+    endClimb();restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
     if(cap&&colliderSaved){set(cap,"set_isTrigger",origTrigger);set(cap,"set_enabled",origEnabled);}
-    grip(0,false);grip(1,false);call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=false;LOG("Original locomotion restored");
+    call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=false;LOG("Original locomotion restored");
 }
 static bool ground(void* body){
     // Rigidbody.SweepTest(direction, out RaycastHit, maxDistance, QueryTriggerInteraction)
@@ -483,6 +502,134 @@ static Vec3 normalized(Vec3 v,Vec3 fallback={0,0,1}){
     float n=length(v);return n>.0001f?v*(1.f/n):fallback;
 }
 static float dot(Vec3 a,Vec3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+static void* localHands(){
+    if(!handsClass||!api.field_static_get_value)return nullptr;
+    void* you=nullptr;
+    if(auto f=api.class_get_field_from_name(handsClass,"you"))api.field_static_get_value(f,&you);
+    return alive(you)?you:nullptr;
+}
+static void fingers(void* hands,int h,bool closed){
+    if(!hands)return;
+    float amount=closed?1.f:0.f;void* a[]={&h,&amount};call(hands,"Fingers",2,a);
+}
+static void resetGrip(){
+    if(closedHands||active){
+        grip(0,false);grip(1,false);
+        auto you=localHands();fingers(you,0,false);fingers(you,1,false);
+    }
+    closedHands=0;
+}
+static bool handClosed(int h){
+    return (closedHands&(1u<<h))&&localPlayer&&
+        !field<bool>(localPlayer,h?"rightHandDisabled":"leftHandDisabled");
+}
+static void applyGrip(){
+    grip(0,handClosed(0));grip(1,handClosed(1));
+}
+static void toggleGrip(unsigned selected){
+    selected&=3;
+    if(!selected)return;
+    // A simultaneous selection synchronizes the pair: close both if either
+    // is open, open both if both are closed. Individual selections toggle only that hand.
+    if(selected==3)closedHands=closedHands==3?0:3;
+    else closedHands^=selected;
+    LOG("Xbox grip mask=%u",closedHands);
+}
+static bool controllerGrip(int node,bool holding,const void* info){
+    if(active&&(node==4||node==5))return handClosed(node==5?1:0);
+    return origGripRead(node,holding,info);
+}
+static void handsLate(void* self,const void* info){
+    origHandsLate(self,info);
+    if(active&&self==localHands()){
+        // GripForTest handles pickup/release; Fingers also closes empty hands.
+        fingers(self,0,handClosed(0));fingers(self,1,handClosed(1));
+    }
+}
+static void toggleLamp(){
+    // Use the original light state and setter; preserve the original
+    // restriction while an incompatible held item is in the right hand.
+    int right=1;void* h[]={&right};
+    if(unbox<bool>(invoke(method(dynamiteClass,"InHand",1),nullptr,h)))return;
+    auto read=invoke(method(lampClass,"get_Lit",0),nullptr);
+    if(!read)return;
+    bool on=!unbox<bool>(read);void* a[]={&on};
+    invoke(method(lampClass,"Set",1),nullptr,a);
+}
+static void removeHeadDrop(){
+    if(!duck.applied||!alive(duck.head))return;
+    Vec3 now=get<Vec3>(duck.head,"get_localPosition");
+    if(length(now+duck.lastHead*(-1.f))<.001f)set(duck.head,"set_localPosition",duck.baseHead);
+    duck.applied=false;
+}
+static void applyHeadDrop(){
+    if(!crouch||!alive(duck.head))return;
+    // Restore our own preceding offset only. A fresh tracked position is
+    // treated as the new baseline, so successive callbacks cannot accumulate it.
+    removeHeadDrop();
+    Vec3 now=get<Vec3>(duck.head,"get_localPosition"),delta{0,-duck.drop,0};
+    auto parent=call(duck.head,"get_parent");
+    if(alive(parent)){
+        void* a[]={&delta};
+        auto converted=call(parent,"InverseTransformVector",1,a);
+        if(converted)delta=unbox<Vec3>(converted,delta);
+    }
+    duck.baseHead=now;duck.lastHead=now+delta;
+    set(duck.head,"set_localPosition",duck.lastHead);duck.applied=true;
+}
+static void restoreCrouch(){
+    removeHeadDrop();
+    if(alive(duck.cap)&&duck.height>0){
+        set(duck.cap,"set_center",duck.center);set(duck.cap,"set_height",duck.height);
+    }
+    duck=CrouchState{};crouch=false;
+}
+static bool canStand(void* p){
+    if(!crouch||!alive(duck.cap)||!alive(duck.head))return true;
+    if(!cameraCast)return false;
+    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34,ignore=1;
+    if(!mask)return false;
+    Vec3 up{0,1,0},origin=get<Vec3>(duck.head,"get_position");
+    auto hc=field<void*>(p,"headCollider");
+    float radius=clamp(get<float>(hc,"get_radius",.13f),.06f,.35f);
+    float distance=duck.drop+.04f;
+    void* a[]={&origin,&radius,&up,&distance,&mask,&ignore};
+    if(unbox<bool>(invoke(cameraCast,nullptr,a),true))return false;
+    auto tr=transform(duck.cap);
+    if(!tr)return false;
+    Vec3 center=get<Vec3>(duck.cap,"get_center");
+    void* ca[]={&center};
+    auto world=call(tr,"TransformPoint",1,ca);
+    if(!world)return false;
+    center=unbox<Vec3>(world);
+    Vec3 scale=get<Vec3>(tr,"get_lossyScale",{1,1,1});
+    float sy=std::max(.01f,std::abs(scale.y));
+    float rr=clamp(get<float>(duck.cap,"get_radius",.25f)*std::max(std::abs(scale.x),std::abs(scale.z)),.06f,1.f);
+    float currentHeight=get<float>(duck.cap,"get_height")*sy;
+    origin=center+up*std::max(0.f,currentHeight*.5f-rr);
+    distance=std::max(0.f,duck.height*sy-currentHeight)+.025f;
+    void* bodyArgs[]={&origin,&rr,&up,&distance,&mask,&ignore};
+    return !unbox<bool>(invoke(cameraCast,nullptr,bodyArgs),true);
+}
+static bool setCrouch(void* p,void* cap,void* head,bool wanted){
+    if(wanted==crouch)return true;
+    if(!wanted){
+        if(!canStand(p)){LOG("Stand refused: overhead obstruction");return false;}
+        restoreCrouch();return true;
+    }
+    if(!alive(cap)||!alive(head)||get<int>(cap,"get_direction",-1)!=1||!cameraCast)return false;
+    float h=get<float>(cap,"get_height"),r=get<float>(cap,"get_radius");
+    Vec3 scale=get<Vec3>(transform(cap),"get_lossyScale",{1,1,1});
+    float sy=std::max(.01f,std::abs(scale.y));
+    if(h<=0||r<=0)return false;
+    float reduction=std::min(.42f/sy,std::max(0.f,h-2*r-.025f));
+    if(reduction<.03f)return false;
+    duck.cap=cap;duck.head=head;duck.height=h;duck.center=get<Vec3>(cap,"get_center");
+    duck.drop=reduction*sy;crouch=true;sprint=false;
+    Vec3 center=duck.center;center.y-=reduction*.5f;
+    set(cap,"set_height",h-reduction);set(cap,"set_center",center);
+    applyHeadDrop();LOG("Crouch enabled, drop=%f",duck.drop);return true;
+}
 static Vec3 cross(Vec3 a,Vec3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 struct SurfaceHit {Vec3 point{},normal{};float distance=0;};
 static int surfaceMask(void* p){
@@ -708,8 +855,8 @@ static void hand(void* p,bool right,void* head){
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){endClimb();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
-    Pad in=snapshot();unsigned menuEdges=takeMenuEdges();
+    if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    Pad in=snapshot();unsigned gripSelection=0;unsigned menuEdges=takeMenuEdges(gripSelection);
     // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
     if(padL3(gp)||(!in.present&&xrStickClick(4)))in.bits|=64;
@@ -728,9 +875,12 @@ static void updated(void* p,const void* info){
     if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))in.bits|=1;
     if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))in.bits|=2;
     if(padButton(gp,"get_buttonNorth"))in.bits|=8;
+    if(padButton(gp,"get_buttonWest"))in.bits|=4;
     unsigned actionEdges=menuEdges|(in.bits&~previous);
     menuEdges=actionEdges&MenuBits;
     if(!in.present&&!gp)closeMenu();
+    bool wasMenu=menuMode;
+    bool changedMode=(menuEdges&ShareBit)!=0;
     if(menuEdges&ShareBit){
         if(menuMode)closeMenu();
         else{menuMode=true;chosenId=0;hud(true);}
@@ -739,7 +889,7 @@ static void updated(void* p,const void* info){
     }
     if(!(in.bits&2))menuBConsumed=false;
     if(menuMode&&(in.bits&2))menuBConsumed=true;
-    bool suppressActions=menuMode||bool((in.bits|previous|menuEdges)&ShareBit);
+    bool suppressActions=wasMenu||menuMode||changedMode||bool((in.bits|previous)&ShareBit);
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
     if(chord&&!wasChord){closeMenu();viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
     if(in.bits&256)viewArmed=false;
@@ -761,7 +911,7 @@ static void updated(void* p,const void* info){
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32|8))||(actionEdges&8)||(in.bits&512))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32|8))||(actionEdges&(2|4|8|16))||(in.bits&512))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -784,6 +934,16 @@ static void updated(void* p,const void* info){
     static bool sprintMoved=false;
     left=dead(left);look=dead(look);
     bool leftAim=(in.bits&64)!=0,rightAim=(in.bits&128)!=0;
+    if(!suppressActions){
+        if((actionEdges&2)&&!climb.on)setCrouch(p,cap,head,!crouch);
+        if(actionEdges&4)toggleLamp();
+        if((actionEdges&16)&&!climb.on){
+            unsigned selected=gripSelection?gripSelection:((in.bits&(64|128))>>6);
+            toggleGrip(selected);
+        }
+    }
+    applyHeadDrop();
+    applyGrip();
     Vec2 walking=leftAim?Vec2{}:left;
     Vec2 camera=rightAim?Vec2{}:look;
     Vec2 overflowL=leftAim?aimHand(0,left,dt):Vec2{};
@@ -796,7 +956,7 @@ static void updated(void* p,const void* info){
     aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
     // RB arms sprint; returning the movement stick to neutral after
     // actually moving disarms it. RB is no longer a grip button.
-    if((actionEdges&32)&&!climb.on&&!suppressActions){sprint=true;sprintMoved=false;}
+    if((actionEdges&32)&&!climb.on&&!suppressActions){if(!crouch||setCrouch(p,cap,head,false)){sprint=true;sprintMoved=false;}}
     if(sprint){
         if(mag(walking)>.001f)sprintMoved=true;
         else if(sprintMoved&&mag(left)<.001f){sprint=false;sprintMoved=false;}
@@ -810,11 +970,11 @@ static void updated(void* p,const void* info){
     Vec3 f=get<Vec3>(head,"get_forward");f.y=0;float len=std::sqrt(f.x*f.x+f.z*f.z);
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
     auto v=get<Vec3>(body,"get_linearVelocity");
-    float speed=sprint?7.5f:4.5f;
+    float speed=crouch?2.2f:sprint?7.5f:4.5f;
     bool jumped=false;
     if(!suppressActions&&!menuMode&&(actionEdges&8)){
         if(climb.on)endClimb();
-        else if(!beginClimb(p,body,head,f))LOG("Climb refused: no eligible nearby wall or physics API");
+        else if((!crouch||setCrouch(p,cap,head,false))&&!beginClimb(p,body,head,f))LOG("Climb refused: no eligible nearby wall or physics API");
     }
     if(climb.on&&!suppressActions&&(actionEdges&1)){
         Vec3 away=climb.normal;endClimb();v=away*3.2f+Vec3{0,4.5f,0};jumped=true;
@@ -835,12 +995,10 @@ static void updated(void* p,const void* info){
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     float step=clamp(dt*35.f,0,1);
     if(!jumped){v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;}
-    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)&&ground(body))v.y=6.26f;
+    if(!jumped&&!suppressActions&&!menuMode&&(actionEdges&1)&&ground(body)&&(!crouch||setCrouch(p,cap,head,false)))v.y=6.26f;
     set(body,"set_linearVelocity",v);
     hand(p,false,head);hand(p,true,head);
-    // Keep the previously provisional LB grip only; right grip awaits the
-    // final binding decision. Do not make sprint grab or release objects.
-    grip(0,(in.bits&16)!=0);grip(1,false);
+    // The latched grips were applied before locomotion, including climbing frames.
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
     renderView(head,dt,true);
     previous=in.bits;
@@ -861,21 +1019,23 @@ static void posed(void* p,const void* info){
             if(head&&(tr==target||tr==follower)){hand(localPlayer,right,head);return;}
         }
     }
+    bool ownHead=active&&p&&localPlayer&&field<int>(p,"node",-1)==3&&
+        transform(p)==duck.head;
+    if(ownHead)removeHeadDrop();
     origPose(p,info);
     if(active&&p&&field<int>(p,"node",-1)==3){
         auto head=transform(p);
         applyPitch(head);
-        auto ownHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
-        if(ownHead){hand(localPlayer,false,ownHead);hand(localPlayer,true,ownHead);}
+        applyHeadDrop();
+        auto localHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
+        if(localHead){hand(localPlayer,false,localHead);hand(localPlayer,true,localHead);}
         if(thirdCam)renderView(head,0,false);
     }
 }
 static bool pressed(const void* info){
-    // B remains suppressed until release when closing menu mode.
-    bool down=(snapshot().bits&2)!=0;
-    if(menuMode&&down)menuBConsumed=true;
-    if(menuMode||menuBConsumed)return false;
-    if(active&&nativeMode)return down;
+    // Active Xbox input toggles the lamp once from X via the original Set().
+    // Do not also process the legacy VR/keyboard button while active.
+    if(active||menuMode)return false;
     return origPressed(info);
 }
 template<class T> static bool hook(void* c,const char* name,int n,T replacement,T* original){
@@ -910,7 +1070,7 @@ static void install(){
         auto thread=api.thread_attach(domain);
         playerClass=klass("GorillaLocomotion","Player");sticksClass=klass("","GillaSticks");
         handsClass=klass("","GillaHands");timeClass=klass("UnityEngine","Time");
-        lampClass=klass("","GillaHeadlamp");snapClass=klass("","SnapTurn");
+        lampClass=klass("","GillaHeadlamp");dynamiteClass=klass("","GillaDynamite");snapClass=klass("","SnapTurn");
         poseClass=klass("","TrackedPose");
         gamepadClass=klass("UnityEngine.InputSystem","Gamepad");
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
@@ -944,6 +1104,8 @@ static void install(){
             if(!hook(snapClass,"Update",0,snapped,&origSnap))LOG("WARNING: smooth turn may conflict with original SnapTurn");
             if(!hook(poseClass,"Apply",0,posed,&origPose))LOG("WARNING: head tracking may override pitch");
             hook(lampClass,"Pressed",0,pressed,&origPressed);
+            if(!hook(handsClass,"Grip",2,controllerGrip,&origGripRead))LOG("WARNING: original XR grip may still affect Xbox grip");
+            if(!hook(handsClass,"LateUpdate",0,handsLate,&origHandsLate))LOG("WARNING: empty hand finger animation may be unavailable");
         }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;
