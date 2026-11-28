@@ -13,6 +13,7 @@ public class SnapTurn : MonoBehaviour
 
 	private void Update()
 	{
+		if (XboxRig.Active) { latched = false; return; }
 		GorillaLocomotion.Player player = GorillaLocomotion.Player.Instance;
 		if (player == null)
 		{
