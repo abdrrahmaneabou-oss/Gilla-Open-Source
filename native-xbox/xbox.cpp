@@ -796,6 +796,12 @@ static bool applyJumpImpulse(void* body,float delta){
 }
 // Remaining fraction of the stick input after the hand reaches a limit.
 // The camera receives only the overflow, including a partial boundary frame.
+// Reduce initial trigger response by 15%, gradually recovering to full
+// reach at full physical travel. Keep raw pressure for aim/grip selection.
+static float handReachResponse(float pressure){
+    float p=clamp(pressure,0.f,1.f);
+    return p*(.85f+.15f*p);
+}
 static float aimAxis(float& angle,float input,float rate,float limit,float dt){
     if(dt<=0||std::abs(input)<.001f)return 0;
     float delta=input*rate*dt;
@@ -1550,7 +1556,7 @@ static void updated(void* p,const void* info){
     // the hand overflow. Never add two requests into a faster camera turn.
     if(std::abs(camera.x)<.001f)camera.x=overflow.x;
     if(std::abs(camera.y)<.001f)camera.y=overflow.y;
-    aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
+    aims[0].reach=handReachResponse(in.lt);aims[1].reach=handReachResponse(in.rt);
     // L3 arms sprint on click (including a click shorter than a frame).
     // No need to keep the stick physically pressed while moving.
     if(leftAim||climb.on||suppressActions){sprint=false;sprintMoved=false;sprintNeutralTime=0;}
