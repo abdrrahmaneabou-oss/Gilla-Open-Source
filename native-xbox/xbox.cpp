@@ -528,7 +528,16 @@ static void observedGameHud(void* self,const void* info){
     if(owner!=self){owner=self;shown=0;}
     auto now=std::chrono::steady_clock::now();
     if(now-last<std::chrono::milliseconds(850))return;
-    if(shown==hudRevision&&now-last<std::chrono::seconds(5))return;
+    if(firstTick){
+        static unsigned lastFinger=0;
+        unsigned f=(freshFinger(fingerSamples[0])&&fingerSamples[0].trigger>.5f?1u:0u)|
+          (freshFinger(fingerSamples[1])&&fingerSamples[1].trigger>.5f?2u:0u)|
+          (freshFinger(fingerSamples[0])&&fingerSamples[0].grip>.5f?4u:0u)|
+          (freshFinger(fingerSamples[1])&&fingerSamples[1].grip>.5f?8u:0u);
+        if(f&&f!=lastFinger){char b[80];std::snprintf(b,sizeof(b),"ORIGINAL FINGERS %X / PLAYER WAIT",f);hudNotice(BuildLabel,b);}
+        lastFinger=f;
+    }
+    if(shown==hudRevision)return;
     auto showing=call(self,"get_Showing");
     if(showing&&api.string_length&&api.string_length(showing)>0)return;
     if(!show)show=exact(gameHudClass,"Show",{"System.String","System.String"});
