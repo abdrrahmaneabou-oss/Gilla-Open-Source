@@ -1,7 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
-#include <dobby.h>
+#include <shadowhook.h>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -187,8 +187,9 @@ template<class T> static bool hook(void* c,const char* name,int n,T replacement,
     if(!m){LOG("Method missing: %s",name);return false;}
     void* address=*reinterpret_cast<void**>(m);Dl_info di{};
     if(!address||!dladdr(address,&di)||!di.dli_fname||!std::strstr(di.dli_fname,"libil2cpp.so")){LOG("Unsupported method pointer: %s",name);return false;}
-    int rc=DobbyHook(address,reinterpret_cast<void*>(replacement),reinterpret_cast<void**>(original));
-    LOG("Hook %s result=%d",name,rc);return rc==0;
+    void* stub=shadowhook_hook_func_addr(address,reinterpret_cast<void*>(replacement),reinterpret_cast<void**>(original));
+    int rc=stub?0:shadowhook_get_errno();
+    LOG("Hook %s result=%d",name,rc);return stub!=nullptr;
 }
 static void install(){
     for(int tries=0;tries<240;++tries){
@@ -213,5 +214,5 @@ static void install(){
     LOG("IL2CPP initialization timed out; original game untouched");
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*,void*){
-    LOG("Native Xbox library loaded");std::thread(install).detach();return JNI_VERSION_1_6;
+    LOG("Native Xbox library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
