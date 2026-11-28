@@ -251,6 +251,9 @@ public final class PadBridge {
         boolean controller=pad(e.getSource())||(src!=null&&pad(src.getSources()));
         boolean standard=KeyEvent.isGamepadButton(e.getKeyCode());
         if(!controller&&!standard)return false;
+        // These buttons have no custom action. Do not log, queue or publish them.
+        int code=e.getKeyCode();
+        if(code==KeyEvent.KEYCODE_BUTTON_X||code==KeyEvent.KEYCODE_BUTTON_Y||code==KeyEvent.KEYCODE_BUTTON_THUMBR)return false;
         boolean fresh=e.getAction()==KeyEvent.ACTION_DOWN&&e.getRepeatCount()==0;
         if(fresh){
             keyCount++;lastKey=KeyEvent.keyCodeToString(e.getKeyCode())+" scan="+e.getScanCode()+" id="+e.getDeviceId();
@@ -260,14 +263,11 @@ public final class PadBridge {
         switch(e.getKeyCode()) {
             case KeyEvent.KEYCODE_BUTTON_A: bit=1;break;
             case KeyEvent.KEYCODE_BUTTON_B: bit=2;break;
-            case KeyEvent.KEYCODE_BUTTON_X: bit=4;break;
-            case KeyEvent.KEYCODE_BUTTON_Y: bit=8;break;
             case KeyEvent.KEYCODE_BUTTON_L1: bit=16;break;
             case KeyEvent.KEYCODE_BUTTON_R1: bit=32;break;
             case KeyEvent.KEYCODE_BUTTON_L2: bit=L2;break;
             case KeyEvent.KEYCODE_BUTTON_R2: bit=R2;break;
             case KeyEvent.KEYCODE_BUTTON_THUMBL: bit=64;break;
-            case KeyEvent.KEYCODE_BUTTON_THUMBR: bit=128;break;
             case KeyEvent.KEYCODE_BUTTON_START: bit=256;break;
             case KeyEvent.KEYCODE_BUTTON_SELECT: bit=512;break;
             case KeyEvent.KEYCODE_DPAD_UP: bit=UP;break;
