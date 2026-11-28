@@ -52,7 +52,7 @@ jobs:
           git -C work/dobby rev-parse HEAD
       - name: Compile ARM64 native library
         run: |
-          cmake -S native-xbox -B work/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DDOBBY_DIR="$PWD/work/dobby"
+          cmake -S native-xbox -B work/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DSHADOW_DIR="$PWD/work/shadowhook"
           cmake --build work/native --target XboxControl -j 4
           test -s work/native/libXboxControl.so
       - name: Compile Android input bridge
@@ -73,7 +73,7 @@ jobs:
           fi
       - name: Repack and verify original assets
         run: |
-          python3 native-xbox/repack.py work/base.apk work/patched.apk work/dex/classes.dex work/native/libXboxControl.so work/unsigned.apk
+          python3 native-xbox/repack.py work/base.apk work/patched.apk work/dex/classes.dex work/native/libXboxControl.so work/shadowhook/jni/arm64-v8a work/unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -P 16 -f 4 work/unsigned.apk work/aligned.apk
       - uses: actions/cache@v4
         with:
