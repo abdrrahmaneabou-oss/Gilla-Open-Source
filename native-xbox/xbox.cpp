@@ -1617,7 +1617,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 15 STABLE INPUT native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 16 SPEED CALIBRATION native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1798,7 +1798,7 @@ static void updated(void* p,const void* info){
     }
     // User measured about 25% below peers: 1 / 0.75 restores parity
     // if the estimate is accurate. Preserve crouch speed.
-    float speed=crouch?2.2f:sprint?10.f:6.f;
+    float speed=crouch?2.2f:sprint?15.f:9.f;
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     // Distinguish a suppressed stick from a physics obstruction without
     // overriding collision, scripted immobilization or server gameplay.
@@ -2115,5 +2115,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 15 STABLE INPUT native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 16 SPEED CALIBRATION native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
