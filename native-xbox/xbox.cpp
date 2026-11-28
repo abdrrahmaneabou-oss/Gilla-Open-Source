@@ -125,6 +125,15 @@ static void* projectPoint=nullptr;
 static void* menuRay=nullptr;
 static std::vector<void*> menuTypes;
 static constexpr float YawRate=150.f, PitchRate=100.f, PitchLimit=85.f;
+// View-relative hand aim; stick motion integrates the angles rather than
+// recentering the hand whenever the stick returns to neutral.
+struct HandAim { float yaw=0,pitch=0,reach=0; };
+static HandAim aims[2];
+static constexpr float HandYawLimit=65.f,HandPitchLimit=55.f;
+static constexpr float HandYawRate=115.f,HandPitchRate=100.f;
+static constexpr float Rad=.017453292519943295f;
+static void resetHands(){aims[0]=HandAim{};aims[1]=HandAim{};}
+static void* lookRotation=nullptr;
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
@@ -398,9 +407,8 @@ static Vec2 padStick(void* pad,const char* name){
 }
 static bool padL3(void* pad){return get<bool>(call(pad,"get_leftStickButton"),"get_isPressed");}
 // XR fallback: the same primary axis click used by Unity CommonUsages.
-static bool xrL3(){
+static bool xrStickClick(int node){
     if(!xrTrackingClass||!xrDevicesClass||!api.string_new)return false;
-    int node=4;
     void* args[]={&node};
     auto id=unbox<uint64_t>(invoke(method(xrTrackingClass,"GetDeviceIdAtXRNode",1),nullptr,args),UINT64_MAX);
     if(id==UINT64_MAX)return false;
@@ -409,6 +417,8 @@ static bool xrL3(){
     void* feature[]={&id,usage,&down};
     return unbox<bool>(invoke(method(xrDevicesClass,"TryGetFeatureValue_bool",3),nullptr,feature))&&down;
 }
+static bool padButton(void* pad,const char* name){return get<bool>(call(pad,name),"get_isPressed");}
+static float padTrigger(void* pad,const char* name){return clamp(unbox<float>(call(call(pad,name),"ReadValue")),0,1);}
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
 static void applyPitch(void* head){
     if(!head)return;
@@ -418,7 +428,7 @@ static void applyPitch(void* head){
 }
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
-    destroyThird();viewArmed=false;
+    destroyThird();viewArmed=false;resetHands();
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
@@ -432,24 +442,82 @@ static bool ground(void* body){
     void* a[]={&down,hit,&distance,&ignore};
     return unbox<bool>(call(body,"SweepTest",4,a));
 }
-static void hand(void* p,bool right,Vec3 h,Vec3 f,Vec3 side,float trigger){
+// Remaining fraction of the stick input after the hand reaches a limit.
+// The camera receives only the overflow, including a partial boundary frame.
+static float aimAxis(float& angle,float input,float rate,float limit,float dt){
+    if(dt<=0||std::abs(input)<.001f)return 0;
+    float delta=input*rate*dt;
+    float next=clamp(angle+delta,-limit,limit);
+    float excess=delta-(next-angle);
+    angle=next;
+    return std::abs(excess)<.0001f?0:clamp(excess/(rate*dt),-1,1);
+}
+static Vec2 aimHand(int h,Vec2 stick,float dt){
+    return {aimAxis(aims[h].yaw,stick.x,HandYawRate,HandYawLimit,dt),
+            aimAxis(aims[h].pitch,stick.y,HandPitchRate,HandPitchLimit,dt)};
+}
+// Same direction: strongest request wins. Opposite requests cancel the axis.
+static float combineEdge(float a,float b){
+    if(a*b<0)return 0;
+    return std::abs(a)>=std::abs(b)?a:b;
+}
+static Vec2 combineEdge(Vec2 a,Vec2 b){
+    return {combineEdge(a.x,b.x),combineEdge(a.y,b.y)};
+}
+static Vec3 normalized(Vec3 v,Vec3 fallback={0,0,1}){
+    float n=length(v);return n>.0001f?v*(1.f/n):fallback;
+}
+static float dot(Vec3 a,Vec3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+static void hand(void* p,bool right,void* head){
+    if(!p||!head)return;
     auto t=field<void*>(p,right?"rightHandTransform":"leftHandTransform");
     auto follower=field<void*>(p,right?"rightHandFollower":"leftHandFollower");
     if(!t||!follower)return;
-    float reach=clamp(field<float>(p,"maxArmLength",1.1f)*.75f,.32f,1.05f);
-    float d=.32f+(std::max(reach,.32f)-.32f)*clamp(trigger,0,1);
-    Vec3 at=h+side*(right?.23f:-.23f)+Vec3{0,-.28f,0}+f*d;
+    const auto& aim=aims[right?1:0];
+    Vec3 h=get<Vec3>(head,"get_position");
+    Vec3 f=normalized(get<Vec3>(head,"get_forward"));
+    Vec3 side=normalized(get<Vec3>(head,"get_right"),{1,0,0});
+    Vec3 up=normalized(get<Vec3>(head,"get_up"),{0,1,0});
+    // Separate angular aim and analog radial extension; both hands retain
+    // their individual aim while sticks are reassigned to walk/look.
+    float y=aim.yaw*Rad, a=aim.pitch*Rad;
+    Vec3 dir=normalized((f*std::cos(y)+side*std::sin(y))*std::cos(a)+up*std::sin(a));
+    Vec3 shoulder=side*(right?.23f:-.23f)+Vec3{0,-.28f,0};
+    float arm=field<float>(p,"maxArmLength",1.5f);
+    if(!finite(arm)||arm<=0)arm=1.5f;
+    // Never extend past the original game's maximum head-to-hand distance.
+    // Solve |shoulder + dir*d| <= arm for the forward distance d.
+    float b=dot(shoulder,dir);
+    float maxD=std::max(0.f,-b+std::sqrt(std::max(0.f,b*b+arm*arm-dot(shoulder,shoulder))));
+    float nearD=std::min(.18f,maxD);
+    float d=nearD+(maxD-nearD)*clamp(aim.reach,0,1);
+    Vec3 at=h+shoulder+dir*d;
+    Vec3 delta=at+h*(-1);
+    if(length(delta)>arm)at=h+normalized(delta)*arm;
     if(field<bool>(p,right?"rightHandDisabled":"leftHandDisabled"))at=h;
-    set(t,"set_position",at);set(follower,"set_position",at);
+    if(lookRotation){
+        void* args[]={&dir,&up};
+        auto q=invoke(lookRotation,nullptr,args);
+        if(q){auto rot=unbox<Quat>(q);set(t,"set_rotation",rot);set(follower,"set_rotation",rot);}
+    }
+    set(t,"set_position",at);
+    // Preserve the game's original hand offsets and reach clamp if callable.
+    auto actual=call(p,right?"CurrentRightHandPosition":"CurrentLeftHandPosition");
+    set(follower,"set_position",unbox<Vec3>(actual,at));
 }
 static void updated(void* p,const void* info){
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
-    if(p!=localPlayer){closeMenu();destroyThird();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
+    if(p!=localPlayer){closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     Pad in=snapshot();unsigned menuEdges=takeMenuEdges();
-    // Sample L3 from the same input sources as the sticks, including XR fallback.
+    // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
-    if(padL3(gp)||(!in.present&&xrL3()))in.bits|=64;
+    if(padL3(gp)||(!in.present&&xrStickClick(4)))in.bits|=64;
+    if(padButton(gp,"get_rightStickButton")||(!in.present&&xrStickClick(5)))in.bits|=128;
+    if(padButton(gp,"get_rightShoulder"))in.bits|=32;
+    if(padButton(gp,"get_leftShoulder"))in.bits|=16;
+    in.lt=std::max(in.lt,padTrigger(gp,"get_leftTrigger"));
+    in.rt=std::max(in.rt,padTrigger(gp,"get_rightTrigger"));
     if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))in.bits|=512;
     if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))in.bits|=256;
     auto dpad=call(gp,"get_dpad");
@@ -477,7 +545,7 @@ static void updated(void* p,const void* info){
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
     Vec2 left=in.present?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
     Vec2 look=in.present?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
-    // Engage the fallback with either stick or L3, not just forward movement.
+    // Engage the fallback with either stick, stick click or sprint button.
     if(!in.present){
         if(mag(left)>.45f||mag(look)>.45f)bridgeTime+=dt;else bridgeTime=0;
     }
@@ -490,7 +558,7 @@ static void updated(void* p,const void* info){
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&64)||(in.bits&512))){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&(64|128|32))||(in.bits&512))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -508,46 +576,72 @@ static void updated(void* p,const void* info){
         if(viewArmed&&!(in.bits&256)){thirdWanted=!thirdWanted;saveView();LOG("View: %s",thirdWanted?"third person":"first person");}
         viewArmed=false;
     }
-    if(edge(128)){crouch=!crouch;if(crouch)sprint=false;}
-    // L3 arms sprint; releasing the stick after movement cancels it.
-    // Pressing L3 while stationary then moving is supported.
+    // L3/R3 are held modifiers. Each stick controls its own hand while
+    // pressed, then resumes movement/camera immediately when released.
     static bool sprintMoved=false;
     left=dead(left);look=dead(look);
-    if(edge(64)){sprint=true;sprintMoved=false;crouch=false;}
+    bool leftAim=(in.bits&64)!=0,rightAim=(in.bits&128)!=0;
+    Vec2 walking=leftAim?Vec2{}:left;
+    Vec2 camera=rightAim?Vec2{}:look;
+    Vec2 overflowL=leftAim?aimHand(0,left,dt):Vec2{};
+    Vec2 overflowR=rightAim?aimHand(1,look,dt):Vec2{};
+    Vec2 overflow=combineEdge(overflowL,overflowR);
+    // Explicit free-camera input takes priority per axis, otherwise use
+    // the hand overflow. Never add two requests into a faster camera turn.
+    if(std::abs(camera.x)<.001f)camera.x=overflow.x;
+    if(std::abs(camera.y)<.001f)camera.y=overflow.y;
+    aims[0].reach=clamp(in.lt,0,1);aims[1].reach=clamp(in.rt,0,1);
+    // RB arms sprint; returning the movement stick to neutral after
+    // actually moving disarms it. RB is no longer a grip button.
+    if(edge(32)){sprint=true;sprintMoved=false;}
     if(sprint){
-        if(mag(left)>.001f)sprintMoved=true;
-        else if(sprintMoved){sprint=false;sprintMoved=false;}
+        if(mag(walking)>.001f)sprintMoved=true;
+        else if(sprintMoved&&mag(left)<.001f){sprint=false;sprintMoved=false;}
     }else sprintMoved=false;
-    // Continuous proportional yaw and pitch for both Android and XR inputs.
-    if(std::abs(look.x)>.001f){
-        float turn=look.x*YawRate*dt;
+    if(std::abs(camera.x)>.001f){
+        float turn=camera.x*YawRate*dt;
         void* a[]={&turn};call(p,"Turn",1,a);
     }
-    pitch=clamp(pitch-look.y*PitchRate*dt,-PitchLimit,PitchLimit);
+    pitch=clamp(pitch-camera.y*PitchRate*dt,-PitchLimit,PitchLimit);
     applyPitch(head);
     Vec3 f=get<Vec3>(head,"get_forward");f.y=0;float len=std::sqrt(f.x*f.x+f.z*f.z);
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
     auto v=get<Vec3>(body,"get_linearVelocity");
-    float speed=crouch?2.2f:sprint?7.5f:4.5f;
-    Vec3 wish=(f*left.y+side*left.x)*speed;
+    float speed=sprint?7.5f:4.5f;
+    Vec3 wish=(f*walking.y+side*walking.x)*speed;
     float step=clamp(dt*35.f,0,1);v.x+=(wish.x-v.x)*step;v.z+=(wish.z-v.z)*step;
     if(!suppressActions&&!menuMode&&edge(1)&&ground(body))v.y=6.26f;
     set(body,"set_linearVelocity",v);
-    Vec3 h=get<Vec3>(head,"get_position");
-    hand(p,false,h,f,side,in.lt);hand(p,true,h,f,side,in.rt);
-    grip(0,(in.bits&16)!=0);grip(1,(in.bits&32)!=0);
+    hand(p,false,head);hand(p,true,head);
+    // Keep the previously provisional LB grip only; right grip awaits the
+    // final binding decision. Do not make sprint grab or release objects.
+    grip(0,(in.bits&16)!=0);grip(1,false);
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
     renderView(head,dt,true);
     previous=in.bits;
 }
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
-// TrackedPose also runs onBeforeRender; preserve the chosen pitch after tracking
-// updates the head. Leave all hand tracking and inactive VR untouched.
+// TrackedPose also runs onBeforeRender. Do not let XR tracking overwrite
+// the local controller-driven hand targets; unrelated objects and inactive
+// VR retain the original behavior.
 static void posed(void* p,const void* info){
+    if(active&&p&&localPlayer){
+        auto tr=transform(p);
+        int node=field<int>(p,"node",-1);
+        auto head=transform(field<void*>(localPlayer,"headCollider"));
+        if((node==4||node==5)&&tr){
+            bool right=node==5;
+            auto target=field<void*>(localPlayer,right?"rightHandTransform":"leftHandTransform");
+            auto follower=field<void*>(localPlayer,right?"rightHandFollower":"leftHandFollower");
+            if(head&&(tr==target||tr==follower)){hand(localPlayer,right,head);return;}
+        }
+    }
     origPose(p,info);
     if(active&&p&&field<int>(p,"node",-1)==3){
         auto head=transform(p);
         applyPitch(head);
+        auto ownHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
+        if(ownHead){hand(localPlayer,false,ownHead);hand(localPlayer,true,ownHead);}
         if(thirdCam)renderView(head,0,false);
     }
 }
@@ -612,6 +706,7 @@ static void install(){
             if(auto c=klass("",name))menuTypes.push_back(c);
         }
         if(!findMenuObjects||!arrayGet||!projectPoint||!menuRay)LOG("Menu API incomplete: no world-button selection");
+        lookRotation=exact(klass("UnityEngine","Quaternion"),"LookRotation",{"UnityEngine.Vector3","UnityEngine.Vector3"});
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
