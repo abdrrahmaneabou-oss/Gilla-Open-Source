@@ -874,6 +874,7 @@ static void updated(void* p,const void* info){
     if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     unsigned gripSelection=0,menuEdges=0,released=0;
     Pad in=readFrame(menuEdges,released,gripSelection);
+    const unsigned queuedNative=menuEdges;
     unsigned nativeBits=in.bits,unityBits=0,xrBits=0;
     // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
     void* gp=unityPad();
@@ -938,14 +939,14 @@ static void updated(void* p,const void* info){
     unsigned debugEdges=actionEdges|(triggerNow&~debug.triggers);
     debug.triggers=triggerNow;
     if(debugEdges){
-        debug.last=debugEdges;debug.sourceNative=(nativeBits|menuEdges)&debugEdges;
+        debug.last=debugEdges;debug.sourceNative=(nativeBits|queuedNative)&debugEdges;
         debug.sourceUnity=unityBits&debugEdges;debug.sourceXR=xrBits&debugEdges;
         if((debugEdges&32768)&&(in.axes&4))debug.sourceNative|=32768;
         if((debugEdges&65536)&&(in.axes&8))debug.sourceNative|=65536;
         for(unsigned i=0;i<17;i++)if(debugEdges&(1u<<i)){debug.count++;debug.result[i]="RECEIVED / not yet executed";}
     }
     if(in.rawSequence!=debug.seq){debug.seq=in.rawSequence;
-        if(in.rawBit&&!(debugEdges&in.rawBit)&&!(in.bits&in.rawBit)){
+        if(in.rawBit&&!(debugEdges&in.rawBit)){
             // Key arrived, but no mapped press was retained by this frame.
             debug.last=in.rawBit;debug.sourceNative=in.rawBit;debug.sourceUnity=debug.sourceXR=0;
             for(unsigned i=0;i<17;i++)if(in.rawBit&(1u<<i))debug.result[i]="NO NEW EDGE";
