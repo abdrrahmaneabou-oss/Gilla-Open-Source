@@ -168,6 +168,7 @@ public sealed class XboxRig : MonoBehaviour
         GillaSticks.DeskOn = true;
         MonsterPlayer.TestGrips = 0;
         ApplyPose();
+        if (rig.leftHandFollower != null && rig.rightHandFollower != null) rig.InitializeValues();
         Application.onBeforeRender += RenderPose;
         Notice("XBOX ON", xr ? "XR input bridge" : "Native gamepad");
         return true;
