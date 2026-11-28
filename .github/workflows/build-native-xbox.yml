@@ -1,0 +1,90 @@
+name: Native Xbox APK
+on:
+  push:
+    branches: [xbox-native]
+    paths: ['native-xbox/**', '.github/workflows/build-native-xbox.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-xbox-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NDK_VERSION: '27.2.12479018'
+      BASE_SHA: ae580ced52cc7758649128625690e5b10fda9a8e310335b339832f2beab3c022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: native-xbox
+          lfs: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache@v4
+        with:
+          path: work/base.apk
+          key: gilla-base-${{ env.BASE_SHA }}
+      - name: Download exact base APK
+        run: |
+          mkdir -p work
+          if [ ! -f work/base.apk ]; then
+            gh release download v0.1.0 --repo stripesvr/Gilla-Open-Source --pattern '*.apk' --output work/base.apk
+          fi
+          echo "$BASE_SHA  work/base.apk" | sha256sum -c -
+      - name: SDK and dependencies
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          curl --fail --location --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o work/apktool.jar
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/jmpews/Dobby.git work/dobby
+          git -C work/dobby rev-parse HEAD
+      - name: Compile ARM64 native library
+        run: |
+          cmake -S native-xbox -B work/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DDOBBY_DIR="$PWD/work/dobby"
+          cmake --build work/native --target XboxControl -j 4
+          test -s work/native/libXboxControl.so
+      - name: Compile Android input bridge
+        run: |
+          mkdir -p work/java work/dex
+          javac -source 8 -target 8 -classpath "$ANDROID_HOME/platforms/android-35/android.jar" -d work/java native-xbox/java/com/gillaredux/xbox/PadBridge.java
+          "$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 29 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output work/dex $(find work/java -name '*.class')
+      - uses: actions/cache@v4
+        with:
+          path: work/patched.apk
+          key: gilla-activity-${{ env.BASE_SHA }}-${{ hashFiles('native-xbox/patch_activity.py') }}
+      - name: Patch Unity activity
+        run: |
+          if [ ! -f work/patched.apk ]; then
+            java -jar work/apktool.jar d -r -f work/base.apk -o work/decoded
+            python3 native-xbox/patch_activity.py work/decoded
+            java -jar work/apktool.jar b work/decoded -o work/patched.apk
+          fi
+      - name: Repack and verify original assets
+        run: |
+          python3 native-xbox/repack.py work/base.apk work/patched.apk work/dex/classes.dex work/native/libXboxControl.so work/unsigned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -P 16 -f 4 work/unsigned.apk work/aligned.apk
+      - uses: actions/cache@v4
+        with:
+          path: work/native-debug.keystore
+          key: gilla-native-debug-key-v1
+      - name: Sign and verify
+        run: |
+          if [ ! -f work/native-debug.keystore ]; then
+            keytool -genkeypair -keystore work/native-debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Gilla Redux Native Debug,O=Personal Development,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          fi
+          mkdir -p output
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks work/native-debug.keystore --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --v4-signing-enabled false --out output/GillaRedux-Xbox-Native.apk work/aligned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose output/GillaRedux-Xbox-Native.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 output/GillaRedux-Xbox-Native.apk
+          sha256sum output/GillaRedux-Xbox-Native.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GillaRedux-Xbox-Native
+          path: output/GillaRedux-Xbox-Native.apk
+          compression-level: 0
+          retention-days: 14
