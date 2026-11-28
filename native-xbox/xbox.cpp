@@ -645,22 +645,23 @@ static bool fractionalTrigger(float v){return v>.001f&&v<.999f;}
 // the Unity control if it has demonstrated analog travel. Preserve zero
 // release from the chosen source, not a max of competing signals.
 struct PressureChannel {
-    int source=0;float value=0,pending=0;bool waiting=false;MonoClock::time_point since{};
-    float update(float androidValue,bool androidProven,float unityValue,bool unityProven,MonoClock::time_point now){
-        if(!source){
-            if(androidProven)source=1;
-            else if(unityProven)source=2;
+    int source=0;float value=0;bool proven=false;
+    float update(float androidValue,bool androidValid,bool androidProven,
+                 float unityValue,bool unityProven,bool digital){
+        bool unityValid=finite(unityValue)&&unityValue>=0.f;
+        bool nativeValid=androidValid&&finite(androidValue)&&androidValue>=0.f;
+        // A proven analog source owns every pressure including zero release.
+        // Provisional sources are used until a genuine fractional sample arrives.
+        if(source==1&&(!nativeValid||!androidProven))proven=false;
+        if(source==2&&(!unityValid||!unityProven))proven=false;
+        if(!proven){
+            if(nativeValid&&androidProven){source=1;proven=true;}
+            else if(unityValid&&unityProven){source=2;proven=true;}
+            else if(nativeValid)source=1;
+            else if(unityValid)source=2;
+            else source=3;
         }
-        if(source==2&&androidProven&&value<=.001f){source=1;waiting=false;}
-        float next=source==1?(androidProven?androidValue:-1.f):source==2?unityValue:-1.f;
-        if(!finite(next)||next<0)return value;
-        next=clamp(next,0,1);
-        // Intermediate values pass immediately. Only abrupt endpoint
-        // excursions need a short stable sample; no invented pressure.
-        bool abrupt=std::abs(next-value)>.65f&&(next<=.001f||next>=.999f);
-        if(!abrupt){waiting=false;value=next;return value;}
-        if(!waiting||std::abs(next-pending)>.001f){waiting=true;pending=next;since=now;return value;}
-        if(now-since>=std::chrono::milliseconds(45)){value=next;waiting=false;}
+        value=clamp(source==1?androidValue:source==2?unityValue:digital?1.f:0.f,0.f,1.f);
         return value;
     }
 };
@@ -1451,18 +1452,16 @@ static void updated(void* p,const void* info){
     if(fractionalTrigger(unityRT))unityPressureProof|=2;
     // A lost Android owner means actual removal/clear, not a partial
     // motion event (Java preserves the validity bit for partial events).
-    if(pressure[0].source==1&&!(in.axes&16))pressure[0]={};
-    if(pressure[1].source==1&&!(in.axes&32))pressure[1]={};
+    if(pressure[0].source==1&&!(in.axes&4))pressure[0]={};
+    if(pressure[1].source==1&&!(in.axes&8))pressure[1]={};
     float androidLT=in.lt,androidRT=in.rt;auto pressureNow=MonoClock::now();
-    in.lt=pressure[0].update(in.lt,(in.axes&20)==20,unityLT,bool(unityPressureProof&1),pressureNow);
-    in.rt=pressure[1].update(in.rt,(in.axes&40)==40,unityRT,bool(unityPressureProof&2),pressureNow);
-    bool useUnityLT=pressure[0].source==2,useUnityRT=pressure[1].source==2;
-    if(useUnityLT||pressure[0].waiting)gripSelection&=~4u;
-    if(useUnityRT||pressure[1].waiting)gripSelection&=~8u;
+    in.lt=pressure[0].update(in.lt,bool(in.axes&4),bool(in.axes&16),unityLT,bool(unityPressureProof&1),bool(nativeBits&32768u));
+    in.rt=pressure[1].update(in.rt,bool(in.axes&8),bool(in.axes&32),unityRT,bool(unityPressureProof&2),bool(nativeBits&65536u));
+    if(pressure[0].source!=1)gripSelection&=~4u;
+    if(pressure[1].source!=1)gripSelection&=~8u;
     static auto pressureLog=MonoClock::now();
     if(pressureNow-pressureLog>=std::chrono::milliseconds(750)){
-        if(in.lt>0||in.rt>0||androidLT>0||androidRT>0||unityLT>0||unityRT>0)
-            LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f owners=%d/%d flags=%x",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,pressure[0].source,pressure[1].source,in.axes);
+        LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f owners=%d/%d flags=%x digital=%x proven=%d/%d",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,pressure[0].source,pressure[1].source,in.axes,nativeBits&98304u,pressure[0].proven,pressure[1].proven);
         pressureLog=pressureNow;
     }
     if(!(in.known&512)&&get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;

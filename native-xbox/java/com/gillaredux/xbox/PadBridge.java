@@ -149,10 +149,18 @@ public final class PadBridge {
         if(axis>=0)return; // locked until controller removal or activity clear
         // Require real fractional travel, not a digital 0/1 endpoint.
         int selected=fractionalTrigger(primary)?0:fractionalTrigger(alias)?1:-1;
-        if(selected<0)return;
-        triggerAxes[hand]=selected;triggerSources[hand]=source;axisDevices[slot]=device;
-        sample[index]=selected==0?primary:alias;
-        android.util.Log.i("GillaXbox","TRIGGER_LOCK hand="+hand+" device="+device+" source="+source+" axis="+selected);
+        if(selected>=0){
+            triggerAxes[hand]=selected;triggerSources[hand]=source;axisDevices[slot]=device;
+            sample[index]=selected==0?primary:alias;
+            android.util.Log.i("GillaXbox","TRIGGER_LOCK hand="+hand+" device="+device+" source="+source+" axis="+selected);
+            return;
+        }
+        // Endpoint-only input is valid but unproven. Do not disable the
+        // entire trigger while waiting for its first fractional sample.
+        float observed=primary>=0?primary:alias;
+        if(observed>=0&&(owner<0||owner==device)){
+            axisDevices[slot]=device;sample[index]=observed;
+        }
     }
     static int chooseAxisOwner(int owner,int candidate,boolean valid,float oldLevel,float newLevel){
         if(!valid)return owner==candidate?-1:owner;
@@ -187,6 +195,8 @@ public final class PadBridge {
         // Do not read an axis belonging to a different event source: Android
         // returns zero for missing axes, which could normalize to 0.5 or 1.
         InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());
+        if(range==null&&(e.getSource()&InputDevice.SOURCE_JOYSTICK)==InputDevice.SOURCE_JOYSTICK)
+            range=d.getMotionRange(a); // restore the original joystick-compatible range fallback
         if(range==null||range.getMax()<=range.getMin())return -1f;
         float raw=e.getAxisValue(a),value=(raw-range.getMin())/(range.getMax()-range.getMin());
         return Float.isNaN(value)||Float.isInfinite(value)?-1f:Math.max(0,Math.min(1,value));
@@ -228,7 +238,7 @@ public final class PadBridge {
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
         if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
         long now=android.os.SystemClock.elapsedRealtime();
-        if(now-lastPressureLog>=500&&(leftPressure>0||rightPressure>0||sample[4]>0||sample[5]>0||Math.abs(sample[1])>.1f)){
+        if(now-lastPressureLog>=1000){
             lastPressureLog=now;
             android.util.Log.i("GillaXbox",String.format(Locale.US,"PRESSURE_ANDROID device=%d source=%x L=(%.3f,%.3f)->%.3f R=(%.3f,%.3f)->%.3f proof=%x owners=%d/%d stick=%.3f/%.3f flags=%x",motionDevice,e.getSource(),lp,la,leftPressure,rp,ra,rightPressure,seen,axisDevices[2],axisDevices[3],sample[0],sample[1],flags));
         }
