@@ -925,12 +925,15 @@ static void updated(void* p,const void* info){
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
     Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
     Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
-    static float reportClock=0;static unsigned lastReportBits=~0u;
+    static float reportClock=0;static unsigned lastReportBits=~0u,lastAction=0;
+    if(actionEdges)lastAction=actionEdges;
     reportClock+=dt;
-    if(reportClock>=.25f||lastReportBits!=in.bits){
+    if(reportClock>=.25f||lastReportBits!=in.bits||actionEdges){
         reportClock=0;lastReportBits=in.bits;
-        char msg[320];std::snprintf(msg,sizeof(msg),"Native=%05X Unity=%05X XR=%05X merged=%05X edge=%05X\nL %.2f %.2f R %.2f %.2f LT %.2f RT %.2f\naxes=%X known=%05X active=%d sprint=%d",
-          nativeBits,unityBits,xrBits,in.bits,actionEdges,left.x,left.y,look.x,look.y,in.lt,in.rt,in.axes,in.known,active,sprint);
+        std::string names;const char* labels[]={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
+        for(unsigned i=0;i<17;i++)if(lastAction&(1u<<i)){if(!names.empty())names+="+";names+=labels[i];}
+        char msg[384];std::snprintf(msg,sizeof(msg),"Native=%05X Unity=%05X XR=%05X merged=%05X\nLast press: %s | L %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f axes=%X active=%d sprint=%d",
+          nativeBits,unityBits,xrBits,in.bits,names.empty()?"none":names.c_str(),left.x,left.y,look.x,look.y,in.lt,in.rt,in.axes,active,sprint);
         diagnostic(msg);
     }
     // Engage the fallback with either stick, stick click or sprint button.

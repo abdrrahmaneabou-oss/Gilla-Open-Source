@@ -23,7 +23,9 @@ public final class PadBridge {
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
-    private static int knownBits, motionDevice=-1, keyCount=0, motionCount=0;
+    private static final SparseIntArray knownKeys=new SparseIntArray();
+    private static final int[] axisDevices={-1,-1,-1,-1};
+    private static volatile int keyCount=0,motionCount=0;
     private static final int L2=32768,R2=65536;
     private static volatile String lastKey="none";
     private static DiagnosticOverlay diagnostic;
@@ -53,28 +55,28 @@ public final class PadBridge {
         }
     }
     public static synchronized void clear() {
-        keyStates.clear();hats.clear();motionStates.clear();knownBits=0;motionDevice=-1;
+        keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();java.util.Arrays.fill(axisDevices,-1);
         if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
     }
     private static synchronized void removeDevice(int id) {
-        keyStates.delete(id); hats.delete(id); motionStates.remove(id);
+        keyStates.delete(id); hats.delete(id); motionStates.remove(id);knownKeys.delete(id);
         if(keyStates.size()==0&&motionStates.size()==0){clear();return;}
-        if(motionDevice==id){motionDevice=motionStates.size()>0?motionStates.keyAt(0):-1;publishMotion();}
+        for(int i=0;i<4;i++)if(axisDevices[i]==id){axisDevices[i]=-1;for(int k=0;k<motionStates.size();k++)if((((int)motionStates.valueAt(k)[6])&(1<<i))!=0){axisDevices[i]=motionStates.keyAt(k);break;}}
         publishButtons();
     }
     private static int combined(SparseIntArray values){
         int bits=0;for(int i=0;i<values.size();i++)bits|=values.valueAt(i);return bits;
     }
     private static void publishButtons(){
-        nativeButtons(combined(keyStates)|combined(hats),knownBits);
+        nativeButtons(combined(keyStates)|combined(hats),combined(knownKeys));
         publishMotion();
     }
     private static void publishMotion(){
-        float[] a=motionStates.get(motionDevice);
-        int b=combined(keyStates);
-        if(a==null){nativeMotion(0,0,0,0,(b&L2)!=0?1:0,(b&R2)!=0?1:0,((knownBits&L2)!=0?4:0)|((knownBits&R2)!=0?8:0));return;}
-        nativeMotion(a[0],a[1],a[2],a[3],Math.max(a[4],(b&L2)!=0?1:0),Math.max(a[5],(b&R2)!=0?1:0),
-            (int)a[6]|((knownBits&L2)!=0?4:0)|((knownBits&R2)!=0?8:0));
+        float[] l=motionStates.get(axisDevices[0]),r=motionStates.get(axisDevices[1]),lt=motionStates.get(axisDevices[2]),rt=motionStates.get(axisDevices[3]);
+        int b=combined(keyStates),knownBits=combined(knownKeys);
+        int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null||(knownBits&L2)!=0?4:0)|(rt!=null||(knownBits&R2)!=0?8:0);
+        nativeMotion(l==null?0:l[0],l==null?0:l[1],r==null?0:r[2],r==null?0:r[3],
+          Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0),flags);
     }
     private static boolean pad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD ||
@@ -89,23 +91,31 @@ public final class PadBridge {
         float v=e.getAxisValue(a);
         return Math.abs(v)<=range.getFlat()?0:v;
     }
+    private static float trigger(MotionEvent e,int a){
+        InputDevice d=e.getDevice();if(d==null)return 0;
+        InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());if(range==null)range=d.getMotionRange(a);
+        if(range==null||range.getMax()<=range.getMin())return 0;
+        float raw=e.getAxisValue(a),value=(raw-range.getMin())/(range.getMax()-range.getMin());
+        return Math.max(0,Math.min(1,value));
+    }
     private static boolean has(MotionEvent e,int a) {
         InputDevice d=e.getDevice(); return d!=null && d.getMotionRange(a)!=null;
     }
     public static synchronized boolean motion(MotionEvent e) {
         if(!loaded || !pad(e.getSource()) || e.getActionMasked()!=MotionEvent.ACTION_MOVE)return false;
-        motionDevice=e.getDeviceId();motionCount++;
+        int motionDevice=e.getDeviceId();motionCount++;
         int rx=has(e,MotionEvent.AXIS_Z)&&has(e,MotionEvent.AXIS_RZ)?MotionEvent.AXIS_Z:MotionEvent.AXIS_RX;
         int ry=rx==MotionEvent.AXIS_Z?MotionEvent.AXIS_RZ:MotionEvent.AXIS_RY;
         int flags=(has(e,MotionEvent.AXIS_X)&&has(e,MotionEvent.AXIS_Y)?1:0)|(has(e,rx)&&has(e,ry)?2:0)
             |(has(e,MotionEvent.AXIS_LTRIGGER)||has(e,MotionEvent.AXIS_BRAKE)?4:0)
             |(has(e,MotionEvent.AXIS_RTRIGGER)||has(e,MotionEvent.AXIS_GAS)?8:0);
+        for(int i=0;i<4;i++)if((flags&(1<<i))!=0)axisDevices[i]=motionDevice;
         motionStates.put(motionDevice,new float[]{axis(e,MotionEvent.AXIS_X),-axis(e,MotionEvent.AXIS_Y),axis(e,rx),-axis(e,ry),
-            Math.max(axis(e,MotionEvent.AXIS_LTRIGGER),axis(e,MotionEvent.AXIS_BRAKE)),
-            Math.max(axis(e,MotionEvent.AXIS_RTRIGGER),axis(e,MotionEvent.AXIS_GAS)),flags});
+            Math.max(trigger(e,MotionEvent.AXIS_LTRIGGER),trigger(e,MotionEvent.AXIS_BRAKE)),
+            Math.max(trigger(e,MotionEvent.AXIS_RTRIGGER),trigger(e,MotionEvent.AXIS_GAS)),flags});
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
-        if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownBits|=UP|DOWN|LEFT|RIGHT;hats.put(motionDevice,next);}
+        if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
         publishButtons();
         return false; // preserve Android/XR event delivery
     }
@@ -148,7 +158,7 @@ public final class PadBridge {
         if(e.getAction()==KeyEvent.ACTION_DOWN)buttons|=bit;
         else if(e.getAction()==KeyEvent.ACTION_UP)buttons&=~bit;
         else return false;
-        knownBits|=bit;keyStates.put(id,buttons);publishButtons();
+        knownKeys.put(id,knownKeys.get(id)|bit);keyStates.put(id,buttons);publishButtons();
         return false;
     }
     // Called from the Unity thread; Android draws only a noninteractive status overlay.
