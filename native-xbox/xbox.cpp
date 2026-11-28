@@ -38,7 +38,14 @@ static unsigned mergedActionEdges(unsigned queued,unsigned released,unsigned hel
 }
 static constexpr float AimOn=.12f,AimOff=.08f;
 static bool aimLatched(float v,bool was){return v>=(was?AimOff:AimOn);}
-static unsigned reachSelection(float lt,float rt){return (lt>=AimOn?1u:0u)|(rt>=AimOn?2u:0u);}
+// Capture the native trigger state at A-down, including a digital-only
+// trigger. Proven analog travel (including zero) remains authoritative.
+static unsigned captureGripChannel(float value,bool valid,bool proven,bool digital,bool& latched,unsigned bit){
+    if(!valid&&!digital){latched=false;return 0;}
+    float effective=(!proven&&digital)?1.f:valid?value:0.f;
+    latched=aimLatched(effective,latched);
+    return (latched?bit:0u)|(bit<<2);
+}
 static bool nativeLeftAim=false,nativeRightAim=false;
 static unsigned pendingReleased=0;
 static unsigned pendingGripSelection=0;
@@ -62,12 +69,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
     pendingReleased|=(input.bits&~unsigned(bits))&QueuedBits;
-    if(axes&4)nativeLeftAim=aimLatched(clamp(lt,0,1),nativeLeftAim);else nativeLeftAim=false;
-    if(axes&8)nativeRightAim=aimLatched(clamp(rt,0,1),nativeRightAim);else nativeRightAim=false;
+    unsigned leftGrip=captureGripChannel(clamp(lt,0,1),bool(axes&4),bool(axes&16),bool(bits&32768),nativeLeftAim,1u);
+    unsigned rightGrip=captureGripChannel(clamp(rt,0,1),bool(axes&8),bool(axes&32),bool(bits&65536),nativeRightAim,2u);
     if(rising&1){
-        // Capture the trigger selection at A-down, not at a later Unity frame.
-        // Bits 2/3 record which analog channels were actually provided.
-        pendingGripSelection=(nativeLeftAim?1u:0u)|(nativeRightAim?2u:0u)|((unsigned(axes)&12u));
+        // Preserve the trigger selection at A-down, even if released before Update.
+        pendingGripSelection=leftGrip|rightGrip;
     }
     input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known),bool(modeChord)};
 }
@@ -1190,8 +1196,8 @@ static void updated(void* p,const void* info){
     float androidLT=in.lt,androidRT=in.rt;auto pressureNow=MonoClock::now();
     in.lt=pressure[0].update(in.lt,bool(in.axes&4),bool(in.axes&16),unityLT,bool(unityPressureProof&1),bool(nativeBits&32768u));
     in.rt=pressure[1].update(in.rt,bool(in.axes&8),bool(in.axes&32),unityRT,bool(unityPressureProof&2),bool(nativeBits&65536u));
-    if(pressure[0].source!=1)gripSelection&=~4u;
-    if(pressure[1].source!=1)gripSelection&=~8u;
+    if(pressure[0].source==2)gripSelection&=~4u;
+    if(pressure[1].source==2)gripSelection&=~8u;
     static auto pressureLog=MonoClock::now();
     if(pressureNow-pressureLog>=std::chrono::milliseconds(750)){
         LOG("PRESSURE_NATIVE Android=%.3f/%.3f Unity=%.3f/%.3f chosen=%.3f/%.3f owners=%d/%d flags=%x digital=%x proven=%d/%d",androidLT,androidRT,unityLT,unityRT,in.lt,in.rt,pressure[0].source,pressure[1].source,in.axes,nativeBits&98304u,pressure[0].proven,pressure[1].proven);
