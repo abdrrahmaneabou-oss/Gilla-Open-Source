@@ -1,3 +1,3 @@
-Build CONTROL 06 (trigger hand aim, L3 sprint, crouch, original camera perspective)
-Controller source: 4c2bcee22ba034b0785e0dbaa860aeee436d924b
-Delta base run: 46172806580
+Build CONTROL 07 STABLE with simultaneous-input audit
+Controller source: 40b756a25dc11b017da1a0811725a4d94ec30cb5
+Delta base run: 46175202628
