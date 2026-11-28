@@ -1,2 +1,2 @@
-Build CONTROL 13 ANALOG FLOOR — proportional LT/RT, sensitivity curve and downward capsule extension
-Delta base run: 46184526372
+Build CONTROL 14 RIG HANDOFF — capture lifecycle, measured torso clearance, speed and jump calibration
+Delta base run: 46187050695

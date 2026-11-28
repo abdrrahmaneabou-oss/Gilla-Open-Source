@@ -20,7 +20,7 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static final String BUILD="XBOX CONTROL 13 ANALOG FLOOR";
+    private static final String BUILD="XBOX CONTROL 14 RIG HANDOFF";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();

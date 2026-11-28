@@ -149,6 +149,11 @@ static void* physicsClass=nullptr;
 static void* prefsClass=nullptr;
 static void* freecamClass=nullptr;
 static void* killcamClass=nullptr;
+static void* monsterPlayerClass=nullptr;
+static void* skinnedRendererClass=nullptr;
+static void* childRenderersMethod=nullptr;
+static bool scriptedSuspended=false;
+
 static void* baseCam=nullptr;
 static bool thirdWanted=false,prefsLoaded=false,viewArmed=false;
 static Vec3 viewSafe{};
@@ -207,6 +212,7 @@ static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
 static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
+static Frame origKillFreeze=nullptr,origKillLate=nullptr;
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -220,7 +226,8 @@ struct FloorSupportState {
     Vec3 originalCenter{},appliedCenter{};
 };
 static FloorSupportState floorSupport;
-static constexpr float FloorSupportExtension=.25f;
+static constexpr float FloorClearance=.015f;
+static MonoClock::time_point floorNextCheck{};
 static MonoClock::time_point activateAfter{};
 static unsigned closedHands=0;
 static void* dynamiteClass=nullptr;
@@ -313,6 +320,12 @@ static void* exact(void* c,const char* name,std::initializer_list<const char*> t
     return nullptr;
 }
 static float length(Vec3 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);}
+static void* localKillCam(){
+    void* k=nullptr;
+    if(killcamClass&&api.field_static_get_value){if(auto f=cachedField(killcamClass,"Local"))api.field_static_get_value(f,&k);}
+    return alive(k)?k:nullptr;
+}
+static bool killBusy(){auto k=localKillCam();return k&&get<bool>(k,"get_Busy");}
 // Own only the original camera's presentation state. Never disable it,
 // blank its mask, create a competing XR camera, or move the tracked head.
 static void viewStatus(const char* state){
@@ -377,7 +390,7 @@ struct ScopedView {
     Vec3 originalLocal{},originalWorld{};int originalMask=0;
     bool moved=false,maskChanged=false,entered=false;
     explicit ScopedView(void* candidate){
-        if(!viewUnityThread||scopedCamera||!active||candidate!=baseCam||!candidate||
+        if(!viewUnityThread||scopedCamera||!active||scriptedSuspended||candidate!=baseCam||!candidate||
            length(viewSafe)<.02f)return;
         if(!alive(candidate)||!get<bool>(candidate,"get_enabled"))return;
         cam=candidate;tr=transform(cam);
@@ -462,7 +475,7 @@ static void lateEnd(void* camera,void* pass,const void* info){
     originalLateEnd(camera,pass,info);
 }
 static void renderView(void* head,float dt,bool advance){
-    if(!active)return;
+    if(!active||scriptedSuspended)return;
     viewUnityThread=true;
     if(!advance)return; // rendering hook owns all camera writes
     loadView();
@@ -711,7 +724,7 @@ static bool writeVelocity(void* body,Vec3 v){
 // Extend the lower end of the standing capsule. Keeping the original
 // upper end fixed avoids expanding the upper collision envelope.
 static void restoreFloorSupport(){
-    auto s=floorSupport;floorSupport=FloorSupportState{};
+    auto s=floorSupport;floorSupport=FloorSupportState{};floorNextCheck={};
     if(!alive(s.cap))return;
     auto height=call(s.cap,"get_height"),center=call(s.cap,"get_center");
     if(!height||!center)return;
@@ -721,30 +734,81 @@ static void restoreFloorSupport(){
     checkedSet(s.cap,"set_center",s.originalCenter);
     checkedSet(s.cap,"set_height",s.originalHeight);
 }
-static void extendFloorSupport(void* cap){
-    if(!alive(cap)||floorSupport.cap||get<int>(cap,"get_direction",-1)!=1)return;
-    auto tr=transform(cap);
-    if(!alive(tr)||get<Vec3>(tr,"get_up").y<.95f)return;
+// Fit the support to the visible local torso, not to a percentage of the
+// old capsule height. Sample after the collider has been enabled.
+struct Bounds3 {Vec3 center,extents;};
+static bool colliderBounds(void* collider,Bounds3& out);
+static std::string unityName(void* obj){
+    auto s=call(obj,"get_name");if(!s||!api.string_chars||!api.string_length)return {};
+    auto p=api.string_chars(s);int n=api.string_length(s);std::string out;
+    for(int i=0;p&&i<n&&i<120;i++)out+=(p[i]<128?char(p[i]):'?');
+    return out;
+}
+static bool localTorsoBottom(void* p,float& bottom,float& height){
+    if(!monsterPlayerClass||!childRenderersMethod||!skinnedRendererClass||!arrayGet||!api.array_length||!api.class_get_type||!api.type_get_object)return false;
+    auto local=invoke(method(monsterPlayerClass,"get_Local",0),nullptr);
+    if(!alive(local)||field<void*>(local,"locomotion")!=p||
+       unbox<bool>(invoke(method(monsterPlayerClass,"get_IsMonster",0),nullptr)))return false;
+    auto bodies=field<void*>(local,"apeBodies");if(!bodies)return false;
+    auto type=api.type_get_object(api.class_get_type(skinnedRendererClass));if(!type)return false;
+    bool includeInactive=false,found=false;
+    for(uintptr_t i=0;i<std::min<uintptr_t>(api.array_length(bodies),16);i++){
+        int index=int(i);void* ba[]={&index};auto go=invoke(arrayGet,bodies,ba);
+        if(!alive(go)||!get<bool>(go,"get_activeInHierarchy"))continue;
+        void* args[]={type,&includeInactive};auto renderers=invoke(childRenderersMethod,go,args);
+        if(!renderers)continue;
+        for(uintptr_t n=0;n<std::min<uintptr_t>(api.array_length(renderers),64);n++){
+            int ri=int(n);void* aa[]={&ri};auto renderer=invoke(arrayGet,renderers,aa);
+            if(!alive(renderer)||!get<bool>(renderer,"get_enabled"))continue;
+            auto mesh=call(renderer,"get_sharedMesh");auto name=unityName(mesh);
+            if(name.find("Torso")==std::string::npos&&name.find("torso")==std::string::npos)continue;
+            Bounds3 b;if(!colliderBounds(renderer,b)||!validVelocity(b.center)||!validVelocity(b.extents))continue;
+            float low=b.center.y-b.extents.y,h=2.f*b.extents.y;
+            if(h<.05f||h>2.f)continue;
+            if(!found||low<bottom){bottom=low;height=h;found=true;}
+        }
+    }
+    return found;
+}
+static void extendFloorSupport(void* p,void* cap,void* head){
+    if(!alive(cap)||!alive(head)||floorSupport.cap||MonoClock::now()<floorNextCheck)return;
+    floorNextCheck=MonoClock::now()+std::chrono::seconds(1);
+    if(monsterPlayerClass&&unbox<bool>(invoke(method(monsterPlayerClass,"get_IsMonster",0),nullptr)))return;
+    auto tr=transform(cap);if(!alive(tr))return;
     auto h=call(cap,"get_height"),ce=call(cap,"get_center"),r=call(cap,"get_radius");
-    if(!h||!ce||!r)return;
-    float height=unbox<float>(h),radius=unbox<float>(r);
-    Vec3 center=unbox<Vec3>(ce);
-    if(!finite(height)||!finite(radius)||height<=0||radius<=0||
-       height+.001f<2.f*radius||!validVelocity(center))return;
-    float extension=height*FloorSupportExtension;
-    Vec3 newCenter=center+Vec3{0,-extension*.5f,0};
-    float newHeight=height+extension;
-    // Write the extension before enabling the capsule. No teleport,
-    // extra force, gravity change or continuous position correction.
-    if(!checkedSet(cap,"set_height",newHeight)||
-       !checkedSet(cap,"set_center",newCenter)||
+    Bounds3 bounds;if(!h||!ce||!r||!colliderBounds(cap,bounds))return;
+    float height=unbox<float>(h),radius=unbox<float>(r);Vec3 center=unbox<Vec3>(ce);
+    if(!finite(height)||!finite(radius)||height<=0||radius<=0||!validVelocity(center))return;
+    float waist=0,torsoHeight=0;
+    bool measured=localTorsoBottom(p,waist,torsoHeight);
+    if(!measured){
+        // Original BackToApe places eyes at floor + apeEyeHeight + 0.1.
+        auto local=invoke(method(monsterPlayerClass,"get_Local",0),nullptr);
+        if(!alive(local)||field<void*>(local,"locomotion")!=p)return;
+        float eye=field<float>(local,"apeEyeHeight",.5f);
+        auto at=get<Vec3>(head,"get_position");
+        if(!validVelocity(at)||!finite(eye)||eye<.15f||eye>1.5f)return;
+        waist=at.y-eye-.1f;torsoHeight=eye;
+    }
+    float supportBottom=bounds.center.y-bounds.extents.y;
+    float extension=clamp(supportBottom-waist+FloorClearance,0.f,std::min(.40f,torsoHeight*.60f));
+    if(extension<.005f){LOG("FLOOR support already low enough: support=%.3f waist=%.3f measured=%d",supportBottom,waist,measured);return;}
+    Vec3 delta{0,-extension,0};void* args[]={&delta};
+    auto local=call(tr,"InverseTransformVector",1,args);if(!local)return;
+    Vec3 localDelta=unbox<Vec3>(local);if(!validVelocity(localDelta))return;
+    bool upright=get<int>(cap,"get_direction",-1)==1&&get<Vec3>(tr,"get_up").y>.95f&&height+.001f>=2.f*radius;
+    float newHeight=upright?height+std::abs(localDelta.y):height;
+    Vec3 newCenter=center+localDelta*(upright?.5f:1.f);
+    if(!checkedSet(cap,"set_height",newHeight)||!checkedSet(cap,"set_center",newCenter)||
        std::abs(get<float>(cap,"get_height")-newHeight)>.001f||
        length(get<Vec3>(cap,"get_center")+newCenter*(-1.f))>.001f){
         checkedSet(cap,"set_center",center);checkedSet(cap,"set_height",height);
-        LOG("Floor support extension rejected; original geometry restored");return;
+        LOG("FLOOR geometry write failed");return;
     }
     floorSupport={cap,height,newHeight,center,newCenter};
-    LOG("Floor support extended downward %.3f local units (height %.3f to %.3f)",extension,height,newHeight);
+    invoke(method(physicsClass,"SyncTransforms",0),nullptr);
+    Bounds3 after;
+    LOG("FLOOR waist=%.3f oldBottom=%.3f newBottom=%.3f requested=%.3f mesh=%d upright=%d",waist,supportBottom,colliderBounds(cap,after)?after.center.y-after.extents.y:supportBottom,extension,measured,upright);
 }
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
@@ -762,7 +826,6 @@ static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     }
     savedCollider=nullptr;active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=crouch=false;LOG("Original locomotion restored");
 }
-struct Bounds3 {Vec3 center,extents;};
 static bool colliderBounds(void* collider,Bounds3& out){
     auto b=call(collider,"get_bounds");if(!b)return false;
     out=unbox<Bounds3>(b);
@@ -1324,6 +1387,13 @@ static void updated(void* p,const void* info){
     unsigned gripSelection=0,menuEdges=0,released=0,reset=0;
     Pad in=readFrame(menuEdges,released,gripSelection,reset);
     static unsigned seenReset=0;
+    // KillCam disables Player.Update, so its own hooks also suspend us.
+    // Never run original locomotion manually while the game owns the rig.
+    if(killBusy()){
+        if(active)stop(p,false,false);
+        scriptedSuspended=true;closeMenu();previous=in.bits;seenReset=reset;return;
+    }
+    if(scriptedSuspended){scriptedSuspended=false;previous=in.bits;menuEdges=released=gripSelection=0;pitch=get<Vec3>(transform(field<void*>(p,"headCollider")),"get_localEulerAngles").x;LOG("SCRIPTED rig returned to gameplay");}
     if(reset!=seenReset){
         seenReset=reset;chordSince=MonoClock::time_point{};chordLatched=false;stop(p,true,true);closeMenu();previous=0;bridgeTime=0;
         activateAfter=MonoClock::now()+std::chrono::milliseconds(250);
@@ -1493,7 +1563,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 13 ANALOG FLOOR native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 14 RIG HANDOFF native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1528,19 +1598,20 @@ static void updated(void* p,const void* info){
     if(disabled||!ready){
         for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
         if(active){LOG("INPUT suspended: disableMovement=%d rigReady=%d",disabled,ready);if(ready)syncOriginalPose(p,head);}
-        stop(p,false,false);previous=in.bits;origUpdate(p,info);return;
+        stop(p,false,false);previous=in.bits;if(get<bool>(p,"get_isActiveAndEnabled")&&ready&&!disabled)origUpdate(p,info);return;
     }
     if(active&&cap!=savedCollider){stop(p,false,false);previous=in.bits;origUpdate(p,info);return;}
     if(!active&&!manualOff&&!chord&&MonoClock::now()>=activateAfter&&(in.present||bridgeTime>.35f||(in.bits&(64|8|32))||(actionEdges&(1|2|4|8|16|32|64)))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
-        savedCollider=cap;colliderSaved=true;extendFloorSupport(cap);set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
+        savedCollider=cap;colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
         pitch=get<Vec3>(head,"get_localEulerAngles").x;if(pitch>180)pitch-=360;
         active=true;nativeMode=in.present;sprint=crouch=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
     }
     if(!active){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
+    if(!crouch&&!climb.on)extendFloorSupport(p,cap,head);
     if(suppressActions)jumpBuffer=0;
     unsigned motionEdges=suppressActions?0:locomotionEdges(actionEdges,jumpBuffer>0);
     for(unsigned bit:{2u,4u,8u,64u})
@@ -1670,7 +1741,9 @@ static void updated(void* p,const void* info){
         }
         if(!readVelocity(body,v)){failedVelocity();return;}
     }
-    float speed=crouch?2.2f:sprint?7.5f:4.5f;
+    // User measured about 25% below peers: 1 / 0.75 restores parity
+    // if the estimate is accurate. Preserve crouch speed.
+    float speed=crouch?2.2f:sprint?10.f:6.f;
     Vec3 wish=(f*walking.y+side*walking.x)*speed;
     // Distinguish a suppressed stick from a physics obstruction without
     // overriding collision, scripted immobilization or server gameplay.
@@ -1690,7 +1763,7 @@ static void updated(void* p,const void* info){
             if(crouch&&!setCrouch(p,cap,head,false)){result(2,"JUMP refused / overhead");}
             else{
                 Vec3 gravity=unbox<Vec3>(invoke(method(physicsClass,"get_gravity",0),nullptr),{0,-7.6f,0});
-                float target=std::sqrt(2.f*clamp(std::abs(gravity.y),1.f,20.f)*2.f);
+                float target=std::sqrt(2.f*clamp(std::abs(gravity.y),1.f,20.f)*(2.f/.75f));
                 // Queue a mass-independent physics-step impulse rather than
                 // relying only on an Update-time velocity write. If the exact
                 // AddForce overload is absent, use the original direct velocity path.
@@ -1721,6 +1794,30 @@ static void updated(void* p,const void* info){
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
     renderView(head,dt,true);
     previous=in.bits;
+}
+// Handoff before Freeze disables Player.Update; after handoff the original
+// KillCam owns all position, camera, grip and physics changes.
+static bool isLocalKillCam(void* k){
+    if(!alive(k))return false;
+    auto local=localKillCam();
+    return local?k==local:localPlayer&&field<void*>(k,"locomotion")==localPlayer;
+}
+static void suspendForKillCam(void* k){
+    if(!isLocalKillCam(k))return;
+    if(!scriptedSuspended){
+        scriptedSuspended=true;
+        if(active)stop(localPlayer,false,false);
+        closeMenu();previous=0;
+        LOG("SCRIPTED KillCam owns the rig; Xbox camera and locomotion suspended");
+    }
+}
+static void killFreeze(void* k,const void* info){
+    suspendForKillCam(k);
+    origKillFreeze(k,info);
+}
+static void killLate(void* k,const void* info){
+    if(isLocalKillCam(k)&&get<bool>(k,"get_Busy"))suspendForKillCam(k);
+    origKillLate(k,info);
 }
 static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // TrackedPose also runs onBeforeRender. Do not let XR tracking overwrite
@@ -1881,6 +1978,9 @@ static void install(){
         prefsClass=klass("UnityEngine","PlayerPrefs");
         freecamClass=klass("","GillaFreecam");
         killcamClass=klass("","KillCam");
+        monsterPlayerClass=klass("","MonsterPlayer");
+        skinnedRendererClass=klass("UnityEngine","SkinnedMeshRenderer");
+        childRenderersMethod=exact(gameObjectClass,"GetComponentsInChildren",{"System.Type","System.Boolean"});
         findMenuObjects=exact(objectClass,"FindObjectsByType",{"System.Type","UnityEngine.FindObjectsSortMode"});
         arrayGet=exact(klass("System","Array"),"GetValue",{"System.Int32"});
         projectPoint=exact(cameraClass,"WorldToViewportPoint",{"UnityEngine.Vector3"});
@@ -1909,6 +2009,8 @@ static void install(){
             if(!hook(handsClass,"Grip",2,controllerGrip,&origGripRead))LOG("WARNING: original XR grip may still affect Xbox grip");
             if(!hook(handsClass,"LateUpdate",0,handsLate,&origHandsLate))LOG("WARNING: empty hand finger animation may be unavailable");
             installViewHook();
+            hook(killcamClass,"Freeze",0,killFreeze,&origKillFreeze);
+            hook(killcamClass,"LateUpdate",0,killLate,&origKillLate);
         }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;
@@ -1917,5 +2019,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 13 ANALOG FLOOR native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 14 RIG HANDOFF native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
