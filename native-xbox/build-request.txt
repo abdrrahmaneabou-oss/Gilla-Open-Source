@@ -1,2 +1,2 @@
-Build CONTROL 09 VIEW JUMP HANDS — final XR ownership and physics verification
-Delta base run: 46180889545
+Build CONTROL 10 HAND RELEASE — preserve analog extension, release angles only
+Delta base run: 46182172937
