@@ -160,6 +160,12 @@ static Vec3 viewSafe{};
 static float viewBlend=0;
 static const char* viewState="FIRST PERSON";
 using MonoClock=std::chrono::steady_clock;
+struct SlowScope {
+    const char* label;MonoClock::time_point start=MonoClock::now();
+    explicit SlowScope(const char* s):label(s){}
+    ~SlowScope(){float ms=std::chrono::duration<float,std::milli>(MonoClock::now()-start).count();
+        if(ms>=40.f)LOG("PERF phase=%s elapsed=%.1f ms",label,ms);}
+};
 static MonoClock::time_point viewRetryAt{};
 static MonoClock::time_point viewRequestedAt{};
 static std::atomic<int> renderRoute{0}; // 1 camera stack, 2 pipeline
@@ -216,6 +222,7 @@ static Frame origKillFreeze=nullptr,origKillLate=nullptr,origKillFixed=nullptr;
 static bool fixedMotionHooked=false;
 static Vec3 fixedWish{};
 static bool fixedWishReady=false;
+static MonoClock::time_point fixedWishAt{};
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -231,6 +238,7 @@ struct FloorSupportState {
 static FloorSupportState floorSupport;
 static constexpr float FloorClearance=.015f;
 static MonoClock::time_point floorNextCheck{};
+static unsigned floorAttempts=0;
 static MonoClock::time_point activateAfter{};
 static unsigned closedHands=0;
 static void* dynamiteClass=nullptr;
@@ -260,7 +268,7 @@ struct MetaHash {
         return h;
     }
 };
-static std::unordered_map<MetaKey,void*,MetaHash> methods,fields;
+static thread_local std::unordered_map<MetaKey,void*,MetaHash> methods,fields;
 
 static void* klass(const char* ns,const char* name){
     size_t n=0; auto d=api.domain_get(); if(!d)return nullptr;
@@ -276,7 +284,7 @@ static void* method(void* c,const char* name,int argc){
 }
 static void* invoke(void* m,void* o,void** a=nullptr){
     if(!m)return nullptr;void* ex=nullptr;void* result=api.runtime_invoke(m,o,a,&ex);
-    if(ex){static int reports=0;if(reports++<10)LOG("Managed call failed (exception); check logcat");return nullptr;}return result;
+    if(ex){static std::atomic<unsigned> reports{0};if(reports.fetch_add(1,std::memory_order_relaxed)<10)LOG("Managed call failed (exception); check logcat");return nullptr;}return result;
 }
 static void* call(void* o,const char* n,int count=0,void** args=nullptr){
     return o?invoke(method(api.object_get_class(o),n,count),o,args):nullptr;
@@ -373,6 +381,22 @@ static Vec3 safeOffset(Vec3 origin,Vec3 offset){
     float dist=length(offset);
     if(dist<.001f)return {};
     Vec3 dir=offset*(1.f/dist);
+    // The original boolean query repeated a SphereCast for every binary-search
+    // step. The exact out-hit overload returns the nearest distance in one call.
+    if(groundCast&&hitClass&&api.value_box){
+        alignas(16) unsigned char storage[128]={};
+        float radius=.12f;int mask=~0x1F34,ignore=1;
+        void* args[]={&origin,&radius,&dir,storage,&dist,&mask,&ignore};
+        auto answer=invoke(groundCast,nullptr,args);
+        if(answer){
+            if(!unbox<bool>(answer))return offset;
+            auto hit=api.value_box(hitClass,storage);
+            float distance=field<float>(hit,"m_Distance",-1.f);
+            if(finite(distance)&&distance>=0.f&&distance<=dist)
+                return dir*std::max(0.f,distance-.08f);
+        }
+    }
+    // Retain the verified clearance algorithm if metadata or hit distance fails.
     if(!blocked(origin,dir,dist))return offset;
     float lo=0,hi=dist;
     for(int i=0;i<8;i++){
@@ -452,6 +476,7 @@ template<size_t N> static void renderedStack(RenderContext<N> ctx,void* camera,b
     if(!viewUnityThread||!active||camera!=baseCam||length(viewSafe)<.02f){
         originalStack<N>(ctx,camera,last,info);return;
     }
+    SlowScope timing("original URP camera stack");
     ScopedView scope(camera);scope.beforeOriginal();
     originalStack<N>(ctx,camera,last,info);scope.completed();
 }
@@ -460,6 +485,7 @@ template<size_t N> static void renderedPipeline(void* self,RenderContext<N> ctx,
     if(!viewUnityThread||!active||!baseCam||length(viewSafe)<.02f){
         originalPipeline<N>(self,ctx,cameras,info);return;
     }
+    SlowScope timing("original URP pipeline");
     ScopedView scope(baseCam);scope.beforeOriginal();
     originalPipeline<N>(self,ctx,cameras,info);scope.completed();
 }
@@ -478,6 +504,7 @@ static void lateEnd(void* camera,void* pass,const void* info){
     originalLateEnd(camera,pass,info);
 }
 static void renderView(void* head,float dt,bool advance){
+    SlowScope timing("camera clearance");
     if(!active||scriptedSuspended)return;
     viewUnityThread=true;
     if(!advance)return; // rendering hook owns all camera writes
@@ -742,7 +769,7 @@ static bool writeVelocity(void* body,Vec3 v){
 // Extend the lower end of the standing capsule. Keeping the original
 // upper end fixed avoids expanding the upper collision envelope.
 static void restoreFloorSupport(){
-    auto s=floorSupport;floorSupport=FloorSupportState{};floorNextCheck={};
+    auto s=floorSupport;floorSupport=FloorSupportState{};floorNextCheck={};floorAttempts=0;
     if(!alive(s.cap))return;
     auto height=call(s.cap,"get_height"),center=call(s.cap,"get_center");
     if(!height||!center)return;
@@ -789,8 +816,11 @@ static bool localTorsoBottom(void* p,float& bottom,float& height){
     return found;
 }
 static void extendFloorSupport(void* p,void* cap,void* head){
-    if(!alive(cap)||!alive(head)||floorSupport.cap||MonoClock::now()<floorNextCheck)return;
+    SlowScope timing("floor calibration");
+    if(floorSupport.cap||floorAttempts>=3||MonoClock::now()<floorNextCheck)return;
+    if(!alive(cap)||!alive(head))return;
     floorNextCheck=MonoClock::now()+std::chrono::seconds(1);
+    ++floorAttempts;
     if(monsterPlayerClass&&unbox<bool>(invoke(method(monsterPlayerClass,"get_IsMonster",0),nullptr)))return;
     auto tr=transform(cap);if(!alive(tr))return;
     auto h=call(cap,"get_height"),ce=call(cap,"get_center"),r=call(cap,"get_radius");
@@ -1310,6 +1340,7 @@ static HandBasis sampleHands(void* p,void* head){
     if(!finite(b.arm)||b.arm<=0)b.arm=1.5f;return b;
 }
 static void hand(void* p,bool right,void* head,const HandBasis& basis){
+    SlowScope timing(right?"right hand":"left hand");
     if(!p||!head)return;
     auto t=field<void*>(p,right?"rightHandTransform":"leftHandTransform");
     auto follower=field<void*>(p,right?"rightHandFollower":"leftHandFollower");
@@ -1477,7 +1508,7 @@ static void updated(void* p,const void* info){
     if(!(in.known&4)&&padButton(gp,"get_buttonWest"))unityBits|=4;
     // Native observation is per control, never per entire controller.
     // XR fallback is used only when neither Android nor a Unity Gamepad supplies that button.
-    if(!gp){
+    if(!gp&&!in.present){
         if(!((in.known|joy.known)&64)&&xrStickClick(4))xrBits|=64;
         if(!((in.known|joy.known)&128)&&xrStickClick(5))xrBits|=128;
         if(!((in.known|joy.known)&1)&&xrFeature(5,"PrimaryButton"))xrBits|=1;
@@ -1526,7 +1557,7 @@ static void updated(void* p,const void* info){
     // unrelated XR tracking must not compete with a physical stick.
     auto fallbackStick=[&](int node,const char* name,Vec2 joystick){
         if(gp){auto v=padStick(gp,name);return in.present?v:strongest(xr(node),v);}
-        return strongest(xr(node),joystick);
+        return in.present?joystick:strongest(xr(node),joystick);
     };
     Vec2 left=(in.axes&1)?Vec2{in.x,in.y}:fallbackStick(4,"get_leftStick",joy.left);
     Vec2 look=(in.axes&2)?Vec2{in.rx,in.ry}:fallbackStick(5,"get_rightStick",joy.right);
@@ -1785,7 +1816,7 @@ static void updated(void* p,const void* info){
     if(dt>0&&mag(left)>.45f&&length(Vec3{v.x,0,v.z})<.10f){
         blockedFor+=dt;if(blockedFor>=.75f){LOG("MOTION held but slow: left %.2f %.2f LT %.2f aim=%d menu=%d axes=%X velocity %.2f %.2f",left.x,left.y,in.lt,leftAim,suppressActions,in.axes,v.x,v.z);blockedFor=0;}
     }else blockedFor=0;
-    fixedWish=wish;fixedWishReady=!jumped;
+    fixedWish=wish;fixedWishReady=!jumped;fixedWishAt=MonoClock::now();
     // Use the actual physics tick for horizontal movement, as DesktopTestRig
     // does. Retain the old Update fallback if the fixed hook cannot install.
     if(!fixedMotionHooked&&!jumped){
@@ -1824,7 +1855,10 @@ static void updated(void* p,const void* info){
             if(jumpBuffer<=0){result(2,"JUMP refused / support or body state");LOG("JUMP refused: sphere=%d ray=%d sweep=%d vy=%.3f gravity=%d constraints=%d",groundCast!=nullptr,climbRay!=nullptr,sweepMethod!=nullptr,v.y,gravityOn,constraints);}
         }
     }
-    if(!writeVelocity(body,v)){failedVelocity();return;}velocityFailures=0;
+    if(!fixedMotionHooked||jumped){
+        if(!writeVelocity(body,v)){failedVelocity();return;}
+    }
+    velocityFailures=0;
     if(queuedImpulse>0){
         if(!applyJumpImpulse(body,queuedImpulse)){
             v.y+=queuedImpulse;
@@ -1870,8 +1904,11 @@ static void killLate(void* k,const void* info){
 // Do not alter its original flying/death logic. Apply ordinary walking only
 // after the original callback and only when locomotion still owns the body.
 static void killFixed(void* k,const void* info){
+    SlowScope timing("KillCam.FixedUpdate");
     origKillFixed(k,info);
-    if(!active||scriptedSuspended||!fixedWishReady||climb.on||!isLocalKillCam(k)||get<bool>(k,"get_Busy")||
+    if(!active||scriptedSuspended||!fixedWishReady||climb.on||
+       MonoClock::now()-fixedWishAt>std::chrono::milliseconds(250)||
+       !isLocalKillCam(k)||get<bool>(k,"get_Busy")||
        field<float>(k,"flying")>0||!alive(localPlayer)||!get<bool>(localPlayer,"get_isActiveAndEnabled")||
        field<bool>(localPlayer,"disableMovement"))return;
     auto body=field<void*>(localPlayer,"playerRigidBody");
