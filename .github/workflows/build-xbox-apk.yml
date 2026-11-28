@@ -1,0 +1,65 @@
+name: Build Gilla Redux Xbox APK
+
+on:
+  push:
+    branches: [xbox-controller]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbox-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check Unity license configuration
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        run: |
+          if [ -z "$UNITY_EMAIL" ] || [ -z "$UNITY_PASSWORD" ] || { [ -z "$UNITY_LICENSE" ] && [ -z "$UNITY_SERIAL" ]; }; then
+            echo "::error::Configure a valid Unity Personal license (UNITY_LICENSE) or professional serial (UNITY_SERIAL), and UNITY_EMAIL and UNITY_PASSWORD in repository Actions secrets. See https://game.ci/docs/github/activation/"
+            exit 1
+          fi
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Recover Android build disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h
+      - name: Build ARM64 APK with Unity
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          unityVersion: 6000.3.27f1
+          targetPlatform: Android
+          projectPath: .
+          buildMethod: GillaBuild.Apk
+          androidExportType: androidPackage
+          allowDirtyBuild: true
+      - name: Verify APK exists
+        run: |
+          test -s Build/GillaRedux-Xbox.apk
+          unzip -tq Build/GillaRedux-Xbox.apk
+          sha256sum Build/GillaRedux-Xbox.apk
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GillaRedux-Xbox-APK
+          path: Build/GillaRedux-Xbox.apk
+          if-no-files-found: error
+          retention-days: 14
