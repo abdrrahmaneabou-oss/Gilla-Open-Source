@@ -1,8 +1,6 @@
 name: Native Xbox APK
 on:
-  push:
-    branches: [xbox-native]
-    paths: ['native-xbox/**', '.github/workflows/build-native-xbox.yml']
+  # Manual only while controller mappings are being finalized.
   workflow_dispatch:
 permissions:
   contents: read

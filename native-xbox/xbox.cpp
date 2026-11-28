@@ -10,6 +10,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <string>
+#include <cstdint>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
@@ -44,6 +45,7 @@ struct Api {
     void*(*object_unbox)(void*);
     void(*field_get_value)(void*,void*,void*);
     void(*field_set_value)(void*,void*,void*);
+    void*(*string_new)(const char*);
     void*(*thread_attach)(void*);
     void(*thread_detach)(void*);
 } api{};
@@ -53,10 +55,15 @@ static void* handsClass=nullptr;
 static void* timeClass=nullptr;
 static void* lampClass=nullptr;
 static void* snapClass=nullptr;
+static void* poseClass=nullptr;
+static void* gamepadClass=nullptr;
+static void* xrTrackingClass=nullptr;
+static void* xrDevicesClass=nullptr;
+static constexpr float YawRate=150.f, PitchRate=100.f, PitchLimit=85.f;
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
-static Frame origUpdate=nullptr,origSnap=nullptr;
+static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr;
 static Press origPressed=nullptr;
 static bool active=false,nativeMode=false,manualOff=false,sprint=false,crouch=false;
 static bool origTrigger=false,origEnabled=false,colliderSaved=false;
@@ -104,13 +111,38 @@ static Vec2 xr(int node){
     if(!sticksClass)return{};float dz=0;void* a[]={&node,&dz};
     return unbox<Vec2>(invoke(method(sticksClass,"Read",2),nullptr,a));
 }
+// Poll Unity's Gamepad as a secondary path when GameActivity does not deliver Android events.
+static void* unityPad(){return invoke(method(gamepadClass,"get_current",0),nullptr);}
+static Vec2 padStick(void* pad,const char* name){
+    return unbox<Vec2>(call(call(pad,name),"ReadValue"));
+}
+static bool padL3(void* pad){return get<bool>(call(pad,"get_leftStickButton"),"get_isPressed");}
+// XR fallback: the same primary axis click used by Unity CommonUsages.
+static bool xrL3(){
+    if(!xrTrackingClass||!xrDevicesClass||!api.string_new)return false;
+    int node=4;
+    void* args[]={&node};
+    auto id=unbox<uint64_t>(invoke(method(xrTrackingClass,"GetDeviceIdAtXRNode",1),nullptr,args),UINT64_MAX);
+    if(id==UINT64_MAX)return false;
+    auto usage=api.string_new("Primary2DAxisClick");
+    bool down=false;
+    void* feature[]={&id,usage,&down};
+    return unbox<bool>(invoke(method(xrDevicesClass,"TryGetFeatureValue_bool",3),nullptr,feature))&&down;
+}
+static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
+static void applyPitch(void* head){
+    if(!head)return;
+    auto e=get<Vec3>(head,"get_localEulerAngles");
+    e.x=pitch;
+    set(head,"set_localEulerAngles",e);
+}
 static void grip(int hand,bool down){void* a[]={&hand,&down};invoke(method(handsClass,"GripForTest",2),nullptr,a);}
 static void stop(void* p){
     if(!active)return;
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     if(body&&!get<bool>(body,"get_isKinematic",true)){auto v=get<Vec3>(body,"get_linearVelocity");v.x=v.z=0;set(body,"set_linearVelocity",v);}
     if(cap&&colliderSaved){set(cap,"set_isTrigger",origTrigger);set(cap,"set_enabled",origEnabled);}
-    grip(0,false);grip(1,false);call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;LOG("Original locomotion restored");
+    grip(0,false);grip(1,false);call(p,"InitializeValues");active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=false;LOG("Original locomotion restored");
 }
 static bool ground(void* body){
     // Rigidbody.SweepTest(direction, out RaycastHit, maxDistance, QueryTriggerInteraction)
@@ -134,20 +166,25 @@ static void updated(void* p,const void* info){
     if(!p){origUpdate(p,info);return;}
     if(p!=localPlayer){localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
     Pad in=snapshot();
+    // Sample L3 from the same input sources as the sticks, including XR fallback.
+    void* gp=unityPad();
+    if(padL3(gp)||(!in.present&&xrL3()))in.bits|=64;
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
     if(chord&&!wasChord){manualOff=!manualOff;if(manualOff)stop(p);}
     if(!in.present&&nativeMode)stop(p);
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
-    Vec2 left=in.present?Vec2{in.x,in.y}:xr(4); // XRNode.LeftHand == 4
-    Vec2 look=in.present?Vec2{in.rx,in.ry}:Vec2{};
-    // XR-only bridge: engage after a deliberate sustained left-stick deflection.
-    if(!in.present){if(mag(left)>.45f)bridgeTime+=dt;else bridgeTime=0;}
+    Vec2 left=in.present?Vec2{in.x,in.y}:strongest(xr(4),padStick(gp,"get_leftStick"));
+    Vec2 look=in.present?Vec2{in.rx,in.ry}:strongest(xr(5),padStick(gp,"get_rightStick"));
+    // Engage the fallback with either stick or L3, not just forward movement.
+    if(!in.present){
+        if(mag(left)>.45f||mag(look)>.45f)bridgeTime+=dt;else bridgeTime=0;
+    }
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     auto head=transform(field<void*>(p,"headCollider"));
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
-    if(!active&&!manualOff&&(in.present||bridgeTime>.35f)){
+    if(!active&&!manualOff&&(in.present||bridgeTime>.35f||(in.bits&64))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
         colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
@@ -158,13 +195,23 @@ static void updated(void* p,const void* info){
     if(!active||chord){previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
     auto edge=[&](unsigned bit){return (in.bits&bit)&&!(previous&bit);};
-    if(edge(64))sprint=!sprint;
     if(edge(128)){crouch=!crouch;if(crouch)sprint=false;}
+    // L3 arms sprint; releasing the stick after movement cancels it.
+    // Pressing L3 while stationary then moving is supported.
+    static bool sprintMoved=false;
     left=dead(left);look=dead(look);
-    if(nativeMode){
-        float turn=look.x*150.f*dt;void* a[]={&turn};call(p,"Turn",1,a);
-        if(std::abs(look.y)>.001f){pitch=clamp(pitch-look.y*100.f*dt,-75,75);auto e=get<Vec3>(head,"get_localEulerAngles");e.x=pitch;set(head,"set_localEulerAngles",e);}
+    if(edge(64)){sprint=true;sprintMoved=false;crouch=false;}
+    if(sprint){
+        if(mag(left)>.001f)sprintMoved=true;
+        else if(sprintMoved){sprint=false;sprintMoved=false;}
+    }else sprintMoved=false;
+    // Continuous proportional yaw and pitch for both Android and XR inputs.
+    if(std::abs(look.x)>.001f){
+        float turn=look.x*YawRate*dt;
+        void* a[]={&turn};call(p,"Turn",1,a);
     }
+    pitch=clamp(pitch-look.y*PitchRate*dt,-PitchLimit,PitchLimit);
+    applyPitch(head);
     Vec3 f=get<Vec3>(head,"get_forward");f.y=0;float len=std::sqrt(f.x*f.x+f.z*f.z);
     if(len>.001f)f=f*(1/len);else f={0,0,1};Vec3 side{f.z,0,-f.x};
     auto v=get<Vec3>(body,"get_linearVelocity");
@@ -179,7 +226,13 @@ static void updated(void* p,const void* info){
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
     previous=in.bits;
 }
-static void snapped(void* p,const void* info){if(!(active&&nativeMode))origSnap(p,info);}
+static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
+// TrackedPose also runs onBeforeRender; preserve the chosen pitch after tracking
+// updates the head. Leave all hand tracking and inactive VR untouched.
+static void posed(void* p,const void* info){
+    origPose(p,info);
+    if(active&&p&&field<int>(p,"node",-1)==3)applyPitch(transform(p));
+}
 static bool pressed(const void* info){if(active&&nativeMode)return(snapshot().bits&2)!=0;return origPressed(info);}
 template<class T> static bool hook(void* c,const char* name,int n,T replacement,T* original){
     if(!c)return false;
@@ -200,14 +253,23 @@ static void install(){
         SYM(class_get_method_from_name);SYM(class_get_field_from_name);SYM(class_get_parent);SYM(object_get_class);
         SYM(runtime_invoke);SYM(object_unbox);SYM(field_get_value);SYM(field_set_value);SYM(thread_attach);SYM(thread_detach);
 #undef SYM
+        api.string_new=reinterpret_cast<decltype(api.string_new)>(dlsym(lib,"il2cpp_string_new"));
         auto domain=api.domain_get();if(!domain){dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         auto thread=api.thread_attach(domain);
         playerClass=klass("GorillaLocomotion","Player");sticksClass=klass("","GillaSticks");
         handsClass=klass("","GillaHands");timeClass=klass("UnityEngine","Time");
         lampClass=klass("","GillaHeadlamp");snapClass=klass("","SnapTurn");
+        poseClass=klass("","TrackedPose");
+        gamepadClass=klass("UnityEngine.InputSystem","Gamepad");
+        xrTrackingClass=klass("UnityEngine.XR","InputTracking");
+        xrDevicesClass=klass("UnityEngine.XR","InputDevices");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
         bool ok=hook(playerClass,"Update",0,updated,&origUpdate);
-        if(ok){hook(snapClass,"Update",0,snapped,&origSnap);hook(lampClass,"Pressed",0,pressed,&origPressed);}
+        if(ok){
+            if(!hook(snapClass,"Update",0,snapped,&origSnap))LOG("WARNING: smooth turn may conflict with original SnapTurn");
+            if(!hook(poseClass,"Apply",0,posed,&origPose))LOG("WARNING: head tracking may override pitch");
+            hook(lampClass,"Pressed",0,pressed,&origPressed);
+        }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;
     }
