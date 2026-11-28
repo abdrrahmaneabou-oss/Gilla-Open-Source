@@ -31,6 +31,11 @@ static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
 static constexpr unsigned RemovedBits=4u|8u|128u;
 static constexpr unsigned QueuedBits=MenuBits|16|32|64|512;
 static unsigned retainedButtons(unsigned bits){return bits&~RemovedBits;}
+// A native down can follow the same Unity down by one frame. Do not
+// toggle an already-held logical button again unless a release was observed.
+static unsigned mergedActionEdges(unsigned queued,unsigned released,unsigned held,unsigned previous){
+    return (queued&(~previous|released))|(held&~previous);
+}
 static constexpr float AimOn=.12f,AimOff=.08f;
 static bool aimLatched(float v,bool was){return v>=(was?AimOff:AimOn);}
 static unsigned reachSelection(float lt,float rt){return (lt>=AimOn?1u:0u)|(rt>=AimOn?2u:0u);}
@@ -668,6 +673,12 @@ struct PressureChannel {
         if(!proven){
             if(nativeValid&&androidProven){source=1;proven=true;}
             else if(unityValid&&unityProven){source=2;proven=true;}
+            // Endpoint-only axes can advertise zero while a valid digital
+            // trigger is pressed. Prefer positive endpoint evidence, then
+            // the digital press. Proven analog zero still owns release.
+            else if(nativeValid&&androidValue>0.f)source=1;
+            else if(unityValid&&unityValue>0.f)source=2;
+            else if(digital)source=3;
             else if(nativeValid)source=1;
             else if(unityValid)source=2;
             else source=3;
@@ -1204,7 +1215,7 @@ static void updated(void* p,const void* info){
     if(gp)joystickBits=0;
     else xrBits&=~joy.known;
     in.bits=retainedButtons(nativeBits|((unityBits|joystickBits|xrBits)&~in.known));
-    unsigned actionEdges=menuEdges|(in.bits&~previous);
+    unsigned actionEdges=mergedActionEdges(menuEdges,released,in.bits,previous);
     menuEdges=actionEdges&MenuBits;
     if(!in.present&&!gp&&!joy.available)closeMenu();
     bool wasMenu=menuMode;
