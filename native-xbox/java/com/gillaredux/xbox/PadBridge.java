@@ -108,6 +108,7 @@ public final class PadBridge {
         if (!down && event.getAction() != KeyEvent.ACTION_UP && !event.isCanceled()) return false;
         if (!acquire(event.getDeviceId(), down)) return false;
         if (jump != down) {
+            Log.i(TAG, "JUMP Android B " + (down ? "down" : "up"));
             jump = down;
             nativeState(x, y, rx, ry, jump);
         }
