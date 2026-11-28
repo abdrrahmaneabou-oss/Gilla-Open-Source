@@ -1,2 +1,1 @@
-Correct XDelta base to latest previous APK (build #29); unchanged gameplay source after four cleanup rounds
-Delta base run: 46191919927
+REWRITE 01 — clean stage 1: left stick, right stick, B; run host tests and compile full APK. No delta base assumed.
