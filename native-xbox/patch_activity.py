@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Patch the exact observed Unity GameActivity; fail rather than guessing."""
-import pathlib,re,sys
+import pathlib,re,sys,zipfile
 root=pathlib.Path(sys.argv[1])
 p=root/'smali/com/unity3d/player/UnityPlayerGameActivity.smali'
 s=p.read_text()
@@ -10,14 +10,7 @@ def inject(sig,code):
     pat=r'(?m)(^\.method [^\n]*'+re.escape(sig)+r'\n[\s\S]*?^\s*\.(?:locals|registers)\s+\d+[^\n]*\n)'
     s,n=re.subn(pat,lambda m:m.group(1)+code+'\n',s,count=1)
     if n!=1:raise RuntimeError('missing '+sig)
-# Initialize only after the original Activity has created its window and view.
-pat=r'(?ms)(^\.method [^\n]*onCreate\(Landroid/os/Bundle;\)V\n)(.*?)(^\.end method[ \t]*$)'
-def after_create(m):
-    body,n=re.subn(r'(?m)^([ \t]*)return-void[ \t]*$',lambda v:v.group(1)+'invoke-static {p0}, '+bridge+'->init(Landroid/app/Activity;)V\n'+v.group(1)+'return-void',m.group(2))
-    if n<1:raise RuntimeError('onCreate return missing')
-    return m.group(1)+body+m.group(3)
-s,n=re.subn(pat,after_create,s,count=1)
-if n!=1:raise RuntimeError('onCreate body missing')
+inject('onCreate(Landroid/os/Bundle;)V','    invoke-static {p0}, '+bridge+'->init(Landroid/app/Activity;)V')
 inject('onPause()V','    invoke-static {}, '+bridge+'->clear()V')
 for name,arg in [('dispatchKeyEvent','KeyEvent'),('dispatchGenericMotionEvent','MotionEvent')]:
     sig=name+'(Landroid/view/'+arg+';)Z'

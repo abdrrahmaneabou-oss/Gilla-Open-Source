@@ -125,12 +125,6 @@ static void* inputControlClass=nullptr;
 static void* joystickChildMethod=nullptr;
 static void* xrTrackingClass=nullptr;
 static void* xrDevicesClass=nullptr;
-static void* xrBoolMethod=nullptr;
-static void* xrFloatMethod=nullptr;
-static void* xrIdMethod=nullptr;
-static void* gameHudClass=nullptr;
-static void* handPoserClass=nullptr;
-static constexpr const char* BuildLabel="XBOX XR-DIAG 04";
 static void* cameraClass=nullptr;
 static void* gameObjectClass=nullptr;
 static void* objectClass=nullptr;
@@ -178,9 +172,7 @@ static void endClimb();
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
-static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr,origGameHudUpdate=nullptr;
-using HandRead=void(*)(void*,float*,float*,float*,const void*);
-static HandRead origHandRead=nullptr;
+static Frame origUpdate=nullptr,origSnap=nullptr,origPose=nullptr,origHandsLate=nullptr;
 using GripRead=bool(*)(int,bool,const void*);
 static GripRead origGripRead=nullptr;
 static Press origPressed=nullptr;
@@ -203,7 +195,6 @@ static unsigned previous=0;
 static float pitch=0,bridgeTime=0;
 static bool firstTick=true;
 static std::unordered_map<std::string,void*> methods;
-static std::mutex methodLock;
 
 static void* klass(const char* ns,const char* name){
     size_t n=0; auto d=api.domain_get(); if(!d)return nullptr;
@@ -212,7 +203,6 @@ static void* klass(const char* ns,const char* name){
 }
 static void* method(void* c,const char* name,int argc){
     if(!c)return nullptr;
-    std::lock_guard<std::mutex> guard(methodLock);
     std::string key=std::to_string(reinterpret_cast<uintptr_t>(c))+":"+name+":"+std::to_string(argc);
     auto it=methods.find(key);if(it!=methods.end())return it->second;
     for(void* p=c;p;p=api.class_get_parent(p)){auto m=api.class_get_method_from_name(p,name,argc);if(m){methods.emplace(key,m);return m;}}
@@ -465,87 +455,18 @@ static Vec2 padStick(void* pad,const char* name){
     return unbox<Vec2>(call(call(pad,name),"ReadValue"));
 }
 static bool padL3(void* pad){return get<bool>(call(pad,"get_leftStickButton"),"get_isPressed");}
-// Same InputDevices feature names used by original GillaSticks, HandPoser
-// and GillaHeadlamp. Sample the device ID once per hand per gameplay frame.
-struct XRHand {
-    uint64_t id=UINT64_MAX;
-    unsigned known=0,down=0;
-    float trigger=0,grip=0;
-    bool triggerValid=false,gripValid=false;
-};
-static constexpr const char* xrNames[]={"PrimaryButton","SecondaryButton","Primary2DAxisClick","Secondary2DAxisClick","MenuButton","TriggerButton","GripButton","Primary2DAxisTouch","Secondary2DAxisTouch"};
-static XRHand readXR(int node){
-    XRHand out;
-    if(!xrIdMethod||!api.string_new)return out;
+// XR fallback: the same primary axis click used by Unity CommonUsages.
+static bool xrFeature(int node,const char* featureName){
+    if(!xrTrackingClass||!xrDevicesClass||!api.string_new)return false;
     void* args[]={&node};
-    out.id=unbox<uint64_t>(invoke(xrIdMethod,nullptr,args),UINT64_MAX);
-    if(out.id==UINT64_MAX)return out;
-    if(xrBoolMethod){
-        for(unsigned i=0;i<9;i++){
-            bool b=false;auto name=api.string_new(xrNames[i]);
-            void* a[]={&out.id,name,&b};
-            if(unbox<bool>(invoke(xrBoolMethod,nullptr,a))){out.known|=1u<<i;if(b)out.down|=1u<<i;}
-        }
-    }
-    if(xrFloatMethod){
-        auto read=[&](const char* name,float& value)->bool{
-            auto n=api.string_new(name);void* a[]={&out.id,n,&value};
-            bool ok=unbox<bool>(invoke(xrFloatMethod,nullptr,a));value=ok?clamp(value,0,1):0;return ok;
-        };
-        out.triggerValid=read("Trigger",out.trigger);
-        out.gripValid=read("Grip",out.grip);
-    }
-    return out;
+    auto id=unbox<uint64_t>(invoke(method(xrTrackingClass,"GetDeviceIdAtXRNode",1),nullptr,args),UINT64_MAX);
+    if(id==UINT64_MAX)return false;
+    auto usage=api.string_new(featureName);
+    bool down=false;
+    void* feature[]={&id,usage,&down};
+    return unbox<bool>(invoke(method(xrDevicesClass,"TryGetFeatureValue_bool",3),nullptr,feature))&&down;
 }
-// The original HandPoser.ReadInput is observed, not overridden. This also
-// captures mouse/keyboard fallback, so the display does not label every
-// observed finger motion as XR without proof.
-struct FingerSample {float trigger=0,grip=0,thumb=0;bool seen=false;std::chrono::steady_clock::time_point at{};};
-static FingerSample fingerSamples[2];
-static void observedHandRead(void* self,float* trigger,float* grip,float* thumb,const void* info){
-    origHandRead(self,trigger,grip,thumb,info);
-    if(!self||field<bool>(self,"remote"))return;
-    int node=field<int>(self,"node",-1);if(node!=4&&node!=5)return;
-    auto& f=fingerSamples[node==5?1:0];
-    f={trigger?clamp(*trigger,0,1):0,grip?clamp(*grip,0,1):0,thumb?clamp(*thumb,0,1):0,true,std::chrono::steady_clock::now()};
-}
-static bool freshFinger(const FingerSample& f){
-    return f.seen&&std::chrono::steady_clock::now()-f.at<std::chrono::seconds(1);
-}
-static std::string hudTop=BuildLabel,hudBottom="Waiting for input";
-static unsigned hudRevision=1;
-static void hudNotice(const std::string& top,const std::string& bottom){
-    if(hudTop!=top||hudBottom!=bottom){hudTop=top;hudBottom=bottom;++hudRevision;LOG("XR HUD: %s / %s",top.c_str(),bottom.c_str());}
-}
-// Reuse the game's own VR-visible HUD; no new scene objects, shaders, or
-// networked entities. Only submit when its regular notification is idle.
-static void observedGameHud(void* self,const void* info){
-    origGameHudUpdate(self,info);
-    if(!self||!gameHudClass||!api.string_new)return;
-    static unsigned shown=0;static void* owner=nullptr;
-    static void* show=nullptr;
-    static auto last=std::chrono::steady_clock::time_point{};
-    if(owner!=self){owner=self;shown=0;}
-    auto now=std::chrono::steady_clock::now();
-    if(now-last<std::chrono::milliseconds(850))return;
-    if(firstTick){
-        static unsigned lastFinger=0;
-        unsigned f=(freshFinger(fingerSamples[0])&&fingerSamples[0].trigger>.5f?1u:0u)|
-          (freshFinger(fingerSamples[1])&&fingerSamples[1].trigger>.5f?2u:0u)|
-          (freshFinger(fingerSamples[0])&&fingerSamples[0].grip>.5f?4u:0u)|
-          (freshFinger(fingerSamples[1])&&fingerSamples[1].grip>.5f?8u:0u);
-        if(f&&f!=lastFinger){char b[80];std::snprintf(b,sizeof(b),"ORIGINAL FINGERS %X / PLAYER WAIT",f);hudNotice(BuildLabel,b);}
-        lastFinger=f;
-    }
-    if(shown==hudRevision)return;
-    auto showing=call(self,"get_Showing");
-    if(showing&&api.string_length&&api.string_length(showing)>0)return;
-    if(!show)show=exact(gameHudClass,"Show",{"System.String","System.String"});
-    if(!show)return;
-    auto top=api.string_new(hudTop.c_str()),bottom=api.string_new(hudBottom.c_str());
-    if(!top||!bottom)return;
-    void* a[]={top,bottom};invoke(show,self,a);shown=hudRevision;last=now;
-}
+static bool xrStickClick(int node){return xrFeature(node,"Primary2DAxisClick");}
 static bool padButton(void* pad,const char* name){return get<bool>(call(pad,name),"get_isPressed");}
 static float padTrigger(void* pad,const char* name){return clamp(unbox<float>(call(call(pad,name),"ReadValue")),0,1);}
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
@@ -1028,30 +949,26 @@ static void updated(void* p,const void* info){
     if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))unityBits|=2;
     if(padButton(gp,"get_buttonNorth"))unityBits|=8;
     if(padButton(gp,"get_buttonWest"))unityBits|=4;
-    // Sample original XR independently even if Gamepad.current exists.
-    auto xl=readXR(4),xrHand=readXR(5);
-    if(xl.down&4)xrBits|=64;
-    if(xrHand.down&4)xrBits|=128;
-    if(xrHand.down&1)xrBits|=1;
-    if(xrHand.down&2)xrBits|=2;
-    if(xl.down&1)xrBits|=4;
-    if(xl.down&2)xrBits|=8;
-    if(xl.down&16)xrBits|=256;
-    // Use distinct analog XR trigger only for reach, never infer RB/LB
-    // from that same trigger or from finger motion.
-    if(!(in.axes&4)&&in.lt<=.001f&&xl.triggerValid)in.lt=xl.trigger;
-    if(!(in.axes&8)&&in.rt<=.001f&&xrHand.triggerValid)in.rt=xrHand.trigger;
+    // Native observation is per control, never per entire controller.
+    // XR fallback is used only when neither Android nor a Unity Gamepad supplies that button.
+    if(!gp){
+        if(!(in.known&64)&&xrStickClick(4))xrBits|=64;
+        if(!(in.known&128)&&xrStickClick(5))xrBits|=128;
+        if(!(in.known&1)&&xrFeature(5,"PrimaryButton"))xrBits|=1;
+        if(!(in.known&2)&&xrFeature(5,"SecondaryButton"))xrBits|=2;
+        if(!(in.known&4)&&xrFeature(4,"PrimaryButton"))xrBits|=4;
+        if(!(in.known&8)&&xrFeature(4,"SecondaryButton"))xrBits|=8;
+        if(!(in.known&256)&&xrFeature(4,"MenuButton"))xrBits|=256;
+    }
     joystickBits&=~in.known;
     // A Gamepad is authoritative when present; Joystick contributes only
     // when no Gamepad is exposed, with XR used for unknown controls.
     if(gp)joystickBits=0;
     else xrBits&=~joy.known;
-    // Explicit Android observations still win; XR supplements a silent
-    // Unity Gamepad for known VR controls. No shoulder/trigger guessing.
     in.bits=nativeBits|((unityBits|joystickBits|xrBits)&~in.known);
     unsigned actionEdges=menuEdges|(in.bits&~previous);
     menuEdges=actionEdges&MenuBits;
-    if(!in.present&&!gp&&!joy.available&&xl.id==UINT64_MAX&&xrHand.id==UINT64_MAX)closeMenu();
+    if(!in.present&&!gp&&!joy.available)closeMenu();
     bool wasMenu=menuMode;
     bool changedMode=(menuEdges&ShareBit)!=0;
     if(menuEdges&ShareBit){
@@ -1131,30 +1048,15 @@ static void updated(void* p,const void* info){
         char tail[256];std::snprintf(tail,sizeof(tail),"Engine presses %u | Sprint %s\n%s %.1f | Gamepad %s | Joystick %s\nGeneric trigger %s\nL %.2f %.2f R %.2f %.2f\nLT %.2f RT %.2f",
             debug.count,sprint?"ON":"OFF",fpsFromFrames?"FPS":"Update Hz",fps,gp?"YES":"NO",joy.available?"YES":"NO",joy.genericTrigger?"ON":"OFF",left.x,left.y,look.x,look.y,in.lt,in.rt);
         line+="\n";line+=tail;
-        char raw[320];
-        std::snprintf(raw,sizeof(raw),"\n%s\nXR L %03X/%03X T%.2f G%.2f R %03X/%03X T%.2f G%.2f\nOriginal fingers L %s %.2f/%.2f R %s %.2f/%.2f",
-            BuildLabel,xl.down,xl.known,xl.trigger,xl.grip,xrHand.down,xrHand.known,xrHand.trigger,xrHand.grip,
-            freshFinger(fingerSamples[0])?"OK":"--",fingerSamples[0].trigger,fingerSamples[0].grip,
-            freshFinger(fingerSamples[1])?"OK":"--",fingerSamples[1].trigger,fingerSamples[1].grip);
-        line+=raw;diagnostic(debug.seq,line.c_str());
-        // Log and publish only meaningful changes, not all stick frames.
-        static unsigned lastRawXR=~0u,lastFingers=~0u;
-        unsigned rawXR=xl.down|(xrHand.down<<9);
-        unsigned fingersMask=(freshFinger(fingerSamples[0])&&fingerSamples[0].trigger>.5f?1u:0u)|
-          (freshFinger(fingerSamples[1])&&fingerSamples[1].trigger>.5f?2u:0u)|
-          (freshFinger(fingerSamples[0])&&fingerSamples[0].grip>.5f?4u:0u)|
-          (freshFinger(fingerSamples[1])&&fingerSamples[1].grip>.5f?8u:0u);
-        if(rawXR!=lastRawXR||fingersMask!=lastFingers||debugEdges){
-            lastRawXR=rawXR;lastFingers=fingersMask;
-            if(debugEdges){
-                std::string names;for(unsigned i=0;i<17;i++)if(debugEdges&(1u<<i)){if(!names.empty())names+="+";names+=labels[i];}
-                char bottom[96];std::snprintf(bottom,sizeof(bottom),"%s XR %03X/%03X F %X",names.c_str(),xl.down,xrHand.down,fingersMask);
-                hudNotice(BuildLabel,bottom);
-            }else if(rawXR||fingersMask){
-                char bottom[96];std::snprintf(bottom,sizeof(bottom),"XR L%03X R%03X F%X",xl.down,xrHand.down,fingersMask);
-                hudNotice(BuildLabel,bottom);
-            }
+        // Passive logging from existing sampled values; no additional managed
+        // calls or hooks. Log edges immediately, and heartbeat every 2 seconds.
+        static auto lastLog=Clock::time_point{};
+        if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
+            lastLog=now;
+            LOG("RECOVERY 05 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+                nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
+        diagnostic(debug.seq,line.c_str());
     };
     struct FlushOnExit {decltype(flush)& f;~FlushOnExit(){f();}} onExit{flush};
     if(changedMode)result(ShareBit,menuMode?"MENU MODE ON":"MENU MODE OFF");
@@ -1373,14 +1275,6 @@ static void install(){
         LOG("Joystick fallback: class=%d named controls=%d",joystickClass!=nullptr,joystickChildMethod!=nullptr);
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
         xrDevicesClass=klass("UnityEngine.XR","InputDevices");
-        xrIdMethod=exact(xrTrackingClass,"GetDeviceIdAtXRNode",{"UnityEngine.XR.XRNode"});
-        xrBoolMethod=exact(xrDevicesClass,"TryGetFeatureValue_bool",{"System.UInt64","System.String","System.Boolean&"});
-        xrFloatMethod=exact(xrDevicesClass,"TryGetFeatureValue_float",{"System.UInt64","System.String","System.Single&"});
-        // GetDeviceIdAtXRNode may use the same enum with a generated internal
-        // declaration; fall back to the previously used single-argument API.
-        if(!xrIdMethod)xrIdMethod=method(xrTrackingClass,"GetDeviceIdAtXRNode",1);
-        LOG("XR APIs id=%d bool=%d float=%d",xrIdMethod!=nullptr,xrBoolMethod!=nullptr,xrFloatMethod!=nullptr);
-        gameHudClass=klass("","GillaHud");handPoserClass=klass("","HandPoser");
         cameraClass=klass("UnityEngine","Camera");
         gameObjectClass=klass("UnityEngine","GameObject");
         objectClass=klass("UnityEngine","Object");
@@ -1405,10 +1299,6 @@ static void install(){
         cameraCast=exact(physicsClass,"SphereCast",{"UnityEngine.Vector3","System.Single","UnityEngine.Vector3","System.Single","System.Int32","UnityEngine.QueryTriggerInteraction"});
         if(!cameraCast)LOG("Third person unavailable: exact camera collision API missing");
         if(!playerClass||!timeClass){if(thread)api.thread_detach(thread);dlclose(lib);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
-        // Install observation independently of locomotion; the version
-        // banner may still appear if the movement hook does not install.
-        if(!hook(gameHudClass,"Update",0,observedGameHud,&origGameHudUpdate))LOG("Original VR HUD unavailable");
-        if(!hook(handPoserClass,"ReadInput",3,observedHandRead,&origHandRead))LOG("Original finger input observation unavailable");
         bool ok=hook(playerClass,"Update",0,updated,&origUpdate);
         if(ok){
             if(!hook(snapClass,"Update",0,snapped,&origSnap))LOG("WARNING: smooth turn may conflict with original SnapTurn");
@@ -1424,5 +1314,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("Native Xbox library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX RECOVERY 05 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
