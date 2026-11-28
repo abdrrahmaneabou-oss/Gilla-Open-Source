@@ -1,2 +1,2 @@
-Build CONTROL 17 ANALOG STABILITY — previously committed fixes only; preserve intended stick overflow and speed
+Build CONTROL 17 — four cleanup rounds through 38f6a7e; full APK plus verified XDelta; no gameplay mapping changes
 Delta base run: 46189816856
