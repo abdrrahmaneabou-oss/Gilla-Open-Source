@@ -26,6 +26,7 @@ public final class PadBridge {
     private static final SparseIntArray hats=new SparseIntArray();
     private static final SparseIntArray knownKeys=new SparseIntArray();
     private static final int[] axisDevices={-1,-1,-1,-1};
+    // Evidence per device: left primary/alias, right primary/alias.
     private static final SparseIntArray analogSeen=new SparseIntArray();
     private static volatile int keyCount=0,motionCount=0;
     private static final int L2=32768,R2=65536;
@@ -100,12 +101,13 @@ public final class PadBridge {
         // All axes, held buttons and the raw sequence enter native code as one snapshot.
         float[] l=motionStates.get(axisDevices[0]),r=motionStates.get(axisDevices[1]),lt=motionStates.get(axisDevices[2]),rt=motionStates.get(axisDevices[3]);
         int b=combined(keyStates),knownBits=combined(knownKeys);
-        int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null||(knownBits&L2)!=0?4:0)|(rt!=null||(knownBits&R2)!=0?8:0);
+        // A key-down is not a measurement of trigger travel. Only motion
+        // samples own trigger channels; key events remain in bits/known.
+        int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null?4:0)|(rt!=null?8:0);
+        if(lt!=null&&(analogSeen.get(axisDevices[2])&3)!=0)flags|=16;
+        if(rt!=null&&(analogSeen.get(axisDevices[3])&12)!=0)flags|=32;
         float x=l==null?0:l[0],y=l==null?0:l[1],rx=r==null?0:r[2],ry=r==null?0:r[3];
-        // Once a trigger has delivered real analog motion, its analog release
-        // takes priority over a potentially missing digital key-up event.
-        float left=triggerValue(lt==null?0:lt[4],lt!=null&&(analogSeen.get(axisDevices[2])&4)!=0,(b&L2)!=0);
-        float right=triggerValue(rt==null?0:rt[5],rt!=null&&(analogSeen.get(axisDevices[3])&8)!=0,(b&R2)!=0);
+        float left=lt==null?0:lt[4],right=rt==null?0:rt[5];
         int bits=b|combined(hats);
         boolean modeChord=false;
         for(int i=0;i<keyStates.size();i++)if((keyStates.valueAt(i)&768)==768){modeChord=true;break;}
@@ -116,8 +118,17 @@ public final class PadBridge {
         sentAxes[0]=x;sentAxes[1]=y;sentAxes[2]=rx;sentAxes[3]=ry;sentAxes[4]=left;sentAxes[5]=right;
     }
     // Pure helpers covered by the host-side regression test.
-    static float triggerValue(float analog,boolean authoritative,boolean digital){
-        return authoritative?analog:Math.max(analog,digital?1f:0f);
+    static boolean fractionalTrigger(float value){
+        return value>.001f&&value<.999f;
+    }
+    // Primary trigger and brake/gas alias may be different representations
+    // of one control. Never take their maximum: one can be a digital 1.
+    // Prefer a channel proven to transmit partial travel, then the primary.
+    // Negative means no valid sample; it is never published as a pressure.
+    static float selectTriggerAxis(float primary,float alias,int evidence){
+        if(primary>=0&&((evidence&1)!=0||alias<0||(evidence&2)==0))return primary;
+        if(alias>=0)return alias;
+        return -1f;
     }
     static int chooseAxisOwner(int owner,int candidate,boolean valid,float oldLevel,float newLevel){
         if(!valid)return owner==candidate?-1:owner;
@@ -146,11 +157,13 @@ public final class PadBridge {
         return Float.isNaN(v)||Float.isInfinite(v)||Math.abs(v)<=range.getFlat()?0:Math.max(-1,Math.min(1,v));
     }
     private static float trigger(MotionEvent e,int a){
-        InputDevice d=e.getDevice();if(d==null)return 0;
-        InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());if(range==null)range=d.getMotionRange(a);
-        if(range==null||range.getMax()<=range.getMin())return 0;
+        InputDevice d=e.getDevice();if(d==null)return -1f;
+        // Do not read an axis belonging to a different event source: Android
+        // returns zero for missing axes, which could normalize to 0.5 or 1.
+        InputDevice.MotionRange range=d.getMotionRange(a,e.getSource());
+        if(range==null||range.getMax()<=range.getMin())return -1f;
         float raw=e.getAxisValue(a),value=(raw-range.getMin())/(range.getMax()-range.getMin());
-        return Float.isNaN(value)||Float.isInfinite(value)?0:Math.max(0,Math.min(1,value));
+        return Float.isNaN(value)||Float.isInfinite(value)?-1f:Math.max(0,Math.min(1,value));
     }
     private static boolean has(MotionEvent e,int a) {
         InputDevice d=e.getDevice(); return d!=null && d.getMotionRange(a)!=null;
@@ -160,20 +173,35 @@ public final class PadBridge {
         int motionDevice=e.getDeviceId();motionCount++;
         int rx=has(e,MotionEvent.AXIS_Z)&&has(e,MotionEvent.AXIS_RZ)?MotionEvent.AXIS_Z:MotionEvent.AXIS_RX;
         int ry=rx==MotionEvent.AXIS_Z?MotionEvent.AXIS_RZ:MotionEvent.AXIS_RY;
-        int flags=(has(e,MotionEvent.AXIS_X)&&has(e,MotionEvent.AXIS_Y)?1:0)|(has(e,rx)&&has(e,ry)?2:0)
-            |(has(e,MotionEvent.AXIS_LTRIGGER)||has(e,MotionEvent.AXIS_BRAKE)?4:0)
-            |(has(e,MotionEvent.AXIS_RTRIGGER)||has(e,MotionEvent.AXIS_GAS)?8:0);
+        int flags=(has(e,MotionEvent.AXIS_X)&&has(e,MotionEvent.AXIS_Y)?1:0)|(has(e,rx)&&has(e,ry)?2:0);
+        float lp=trigger(e,MotionEvent.AXIS_LTRIGGER),la=trigger(e,MotionEvent.AXIS_BRAKE);
+        float rp=trigger(e,MotionEvent.AXIS_RTRIGGER),ra=trigger(e,MotionEvent.AXIS_GAS);
+        int seen=analogSeen.get(motionDevice);
+        if(fractionalTrigger(lp))seen|=1;if(fractionalTrigger(la))seen|=2;
+        if(fractionalTrigger(rp))seen|=4;if(fractionalTrigger(ra))seen|=8;
+        analogSeen.put(motionDevice,seen);
+        float leftPressure=selectTriggerAxis(lp,la,seen&3);
+        float rightPressure=selectTriggerAxis(rp,ra,(seen>>2)&3);
+        if(leftPressure>=0)flags|=4;if(rightPressure>=0)flags|=8;
         // Reuse the device's existing sample instead of allocating a new array
         // for every high-frequency stick/trigger event.
         float[] sample=motionStates.get(motionDevice);
         if(sample==null){sample=new float[7];motionStates.put(motionDevice,sample);}
         sample[0]=axis(e,MotionEvent.AXIS_X);sample[1]=-axis(e,MotionEvent.AXIS_Y);
         sample[2]=axis(e,rx);sample[3]=-axis(e,ry);
-        sample[4]=Math.max(trigger(e,MotionEvent.AXIS_LTRIGGER),trigger(e,MotionEvent.AXIS_BRAKE));
-        sample[5]=Math.max(trigger(e,MotionEvent.AXIS_RTRIGGER),trigger(e,MotionEvent.AXIS_GAS));sample[6]=flags;
-        int seen=analogSeen.get(motionDevice);if(sample[4]>.16f)seen|=4;if(sample[5]>.16f)seen|=8;analogSeen.put(motionDevice,seen);
+        sample[4]=Math.max(0f,leftPressure);
+        sample[5]=Math.max(0f,rightPressure);sample[6]=flags;
         for(int i=0;i<4;i++){
-            int owner=axisDevices[i];axisDevices[i]=chooseAxisOwner(owner,motionDevice,(flags&(1<<i))!=0,level(motionStates.get(owner),i),level(sample,i));
+            int owner=axisDevices[i];
+            // Prefer a live trigger source with demonstrated fractional travel
+            // over an unproven/binary source, even if that source is stuck at 1.
+            int proofMask=i==2?3:i==3?12:0;
+            boolean valid=(flags&(1<<i))!=0;
+            if(valid&&proofMask!=0&&(seen&proofMask)!=0&&(analogSeen.get(owner)&proofMask)==0)
+                axisDevices[i]=motionDevice;
+            else if(valid&&proofMask!=0&&owner>=0&&owner!=motionDevice&&(analogSeen.get(owner)&proofMask)!=0&&(seen&proofMask)==0){
+                // A binary secondary source must not steal a proven analog channel.
+            }else axisDevices[i]=chooseAxisOwner(owner,motionDevice,valid,level(motionStates.get(owner),i),level(sample,i));
         }
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);

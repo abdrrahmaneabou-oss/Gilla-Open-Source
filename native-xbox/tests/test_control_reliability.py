@@ -11,7 +11,7 @@ def method(signature):
     while depth:
         depth+=(java[pos]=="{")-(java[pos]=="}"); pos+=1
     return java[start:pos]
-methods=method("static float triggerValue(")+ "\n"+method("static int chooseAxisOwner(")
+methods=method("static boolean fractionalTrigger(")+ "\n"+method("static float selectTriggerAxis(")+"\n"+method("static int chooseAxisOwner(")
 source="public class Test {\n"+methods+"""
 static void check(boolean condition){if(!condition)throw new AssertionError();}
 public static void main(String[] args){
@@ -23,16 +23,24 @@ public static void main(String[] args){
     check(chooseAxisOwner(7,8,true,0,0)==7);
     check(chooseAxisOwner(7,7,false,1,0)==-1);
     check(chooseAxisOwner(7,8,false,1,0)==7);
-    check(triggerValue(0,true,true)==0);
-    check(triggerValue(.7f,true,true)==.7f);
-    check(triggerValue(0,false,true)==1);
-    check(triggerValue(0,false,false)==0);
+    check(selectTriggerAxis(.25f,1f,1)==.25f);
+    check(selectTriggerAxis(1f,.25f,2)==.25f);
+    check(selectTriggerAxis(0f,1f,1)==0f);
+    check(selectTriggerAxis(1f,0f,2)==0f);
+    check(selectTriggerAxis(-1f,.4f,2)==.4f);
+    check(selectTriggerAxis(-1f,-1f,0)==-1f);
+    for(int i=0;i<=1000;i++){
+        float v=i/1000f;
+        check(selectTriggerAxis(v,1f,1)==v);
+        check(selectTriggerAxis(1f,v,2)==v);
+    }
+    check(fractionalTrigger(.25f)&&!fractionalTrigger(0)&&!fractionalTrigger(1));
     int owner=7;
     for(int i=0;i<100000;i++){
         owner=chooseAxisOwner(owner,8,true,1,0);
         check(owner==7);
     }
-    System.out.println("12 assertions and 100000 competing-neutral samples passed");
+    System.out.println("Trigger sweep assertions and 100000 competing-neutral samples passed");
 }
 }"""
 with tempfile.TemporaryDirectory() as d:

@@ -611,11 +611,25 @@ static bool xrFeature(int node,const char* featureName){
 }
 static bool xrStickClick(int node){return xrFeature(node,"Primary2DAxisClick");}
 static bool padButton(void* pad,const char* name){return get<bool>(call(pad,name),"get_isPressed");}
-static float padTrigger(void* pad,const char* name){return clamp(unbox<float>(call(call(pad,name),"ReadValue")),0,1);}
+static float padTrigger(void* pad,const char* name){
+    auto raw=call(call(pad,name),"ReadValue");
+    if(!raw)return -1.f;
+    float value=unbox<float>(raw,-1.f);return finite(value)&&value>=0.f?clamp(value,0,1):-1.f;
+}
+static bool fractionalTrigger(float v){return v>.001f&&v<.999f;}
+// Native pressure is preferred once demonstrated analog. Otherwise use
+// the Unity control if it has demonstrated analog travel. Preserve zero
+// release from the chosen source, not a max of competing signals.
+static float resolveTrigger(float androidValue,bool androidValid,bool androidProven,
+                            float unityValue,bool unityProven,bool& useUnity){
+    bool unityValid=finite(unityValue)&&unityValue>=0.f;
+    useUnity=unityValid&&(!androidValid||(!androidProven&&unityProven));
+    return clamp(useUnity?unityValue:androidValid?androidValue:0.f,0,1);
+}
 static Vec2 strongest(Vec2 a,Vec2 b){return mag(a)>=mag(b)?a:b;}
 // Only explicit semantic control names are assigned Xbox actions. Generic
 // numbered buttons/trigger are not guessed, since layouts vary by vendor.
-struct JoySample {unsigned bits=0,known=0;Vec2 left{},right{};float lt=0,rt=0;bool genericTrigger=false,available=false;};
+struct JoySample {unsigned bits=0,known=0;Vec2 left{},right{};float lt=-1,rt=-1;bool genericTrigger=false,available=false;void* device=nullptr;};
 static JoySample readJoystick(){
     JoySample out;
     auto joy=invoke(method(joystickClass,"get_current",0),nullptr);
@@ -647,7 +661,7 @@ static JoySample readJoystick(){
             lt=child({"leftTrigger","lt"});rt=child({"rightTrigger","rt"});
         }
     }
-    if(!joy)return out;out.available=true;
+    if(!joy)return out;out.available=true;out.device=joy;
     for(unsigned i=0;i<15;i++)if(buttons[i]&&method(api.object_get_class(buttons[i]),"get_isPressed",0)){
         out.known|=1u<<i;if(get<bool>(buttons[i],"get_isPressed"))out.bits|=1u<<i;
     }
@@ -659,8 +673,12 @@ static JoySample readJoystick(){
         return {clamp(unbox<float>(call(x,"ReadValue")),-1,1),clamp(unbox<float>(call(y,"ReadValue")),-1,1)};
     };
     out.left=stick(l?l:call(joy,"get_stick"));out.right=stick(rr);
-    if(lt&&method(api.object_get_class(lt),"get_isPressed",0))out.lt=clamp(unbox<float>(call(lt,"ReadValue")),0,1);
-    if(rt&&method(api.object_get_class(rt),"get_isPressed",0))out.rt=clamp(unbox<float>(call(rt,"ReadValue")),0,1);
+    auto analog=[](void* control){
+        if(!control||!method(api.object_get_class(control),"get_isPressed",0))return -1.f;
+        auto raw=call(control,"ReadValue");if(!raw)return -1.f;
+        float v=unbox<float>(raw,-1.f);return finite(v)&&v>=0.f?clamp(v,0,1):-1.f;
+    };
+    out.lt=analog(lt);out.rt=analog(rt);
     out.genericTrigger=get<bool>(call(joy,"get_trigger"),"get_isPressed");
     return out;
 }
@@ -1270,8 +1288,26 @@ static void updated(void* p,const void* info){
     if(!(in.known&128)&&padButton(gp,"get_rightStickButton"))unityBits|=128;
     if(!(in.known&32)&&padButton(gp,"get_rightShoulder"))unityBits|=32;
     if(!(in.known&16)&&padButton(gp,"get_leftShoulder"))unityBits|=16;
-    if(!(in.axes&4))in.lt=gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
-    if(!(in.axes&8))in.rt=gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
+    // Proven Android analog channels are authoritative. If Android only
+    // reports endpoints, allow Unity's actual analog ReadValue to take over.
+    // The proof persists through release but resets on source/lifecycle change.
+    static void* pressureDevice=nullptr;
+    static unsigned pressureReset=0,unityPressureProof=0;
+    void* pressureSource=gp?gp:joy.device;
+    if(pressureSource!=pressureDevice||reset!=pressureReset){
+        pressureDevice=pressureSource;pressureReset=reset;unityPressureProof=0;
+    }
+    float unityLT=(in.axes&16)?-1.f:gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
+    float unityRT=(in.axes&32)?-1.f:gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
+    if(fractionalTrigger(unityLT))unityPressureProof|=1;
+    if(fractionalTrigger(unityRT))unityPressureProof|=2;
+    bool useUnityLT=false,useUnityRT=false;
+    in.lt=resolveTrigger(in.lt,bool(in.axes&4),bool(in.axes&16),unityLT,bool(unityPressureProof&1),useUnityLT);
+    in.rt=resolveTrigger(in.rt,bool(in.axes&8),bool(in.axes&32),unityRT,bool(unityPressureProof&2),useUnityRT);
+    // A-down native grip snapshots must not override the actual selected
+    // analog source if Unity supplied the pressure for that hand.
+    if(useUnityLT)gripSelection&=~4u;
+    if(useUnityRT)gripSelection&=~8u;
     if(!(in.known&512)&&get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
     if(!(in.known&256)&&get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
     auto dpad=((in.known&(UpBit|DownBit|LeftBit|RightBit))!=(UpBit|DownBit|LeftBit|RightBit))?call(gp,"get_dpad"):nullptr;
