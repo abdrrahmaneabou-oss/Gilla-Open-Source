@@ -213,6 +213,14 @@ static Press origPressed=nullptr;
 static bool active=false,nativeMode=false,manualOff=false,sprint=false,crouch=false;
 static bool origTrigger=false,origEnabled=false,colliderSaved=false;
 static void* savedCollider=nullptr;
+// Floor support geometry only; never offset the tracked head or avatar.
+struct FloorSupportState {
+    void* cap=nullptr;
+    float originalHeight=0,appliedHeight=0;
+    Vec3 originalCenter{},appliedCenter{};
+};
+static FloorSupportState floorSupport;
+static constexpr float FloorSupportExtension=.25f;
 static MonoClock::time_point activateAfter{};
 static unsigned closedHands=0;
 static void* dynamiteClass=nullptr;
@@ -700,11 +708,50 @@ static bool writeVelocity(void* body,Vec3 v){
     void* a[]={&v};void* ex=nullptr;api.runtime_invoke(m,body,a,&ex);
     return ex==nullptr;
 }
+// Extend the lower end of the standing capsule. Keeping the original
+// upper end fixed avoids expanding the upper collision envelope.
+static void restoreFloorSupport(){
+    auto s=floorSupport;floorSupport=FloorSupportState{};
+    if(!alive(s.cap))return;
+    auto height=call(s.cap,"get_height"),center=call(s.cap,"get_center");
+    if(!height||!center)return;
+    // Do not overwrite geometry changed by the original game while active.
+    if(std::abs(unbox<float>(height)-s.appliedHeight)>.001f||
+       length(unbox<Vec3>(center)+s.appliedCenter*(-1.f))>.001f)return;
+    checkedSet(s.cap,"set_center",s.originalCenter);
+    checkedSet(s.cap,"set_height",s.originalHeight);
+}
+static void extendFloorSupport(void* cap){
+    if(!alive(cap)||floorSupport.cap||get<int>(cap,"get_direction",-1)!=1)return;
+    auto tr=transform(cap);
+    if(!alive(tr)||get<Vec3>(tr,"get_up").y<.95f)return;
+    auto h=call(cap,"get_height"),ce=call(cap,"get_center"),r=call(cap,"get_radius");
+    if(!h||!ce||!r)return;
+    float height=unbox<float>(h),radius=unbox<float>(r);
+    Vec3 center=unbox<Vec3>(ce);
+    if(!finite(height)||!finite(radius)||height<=0||radius<=0||
+       height+.001f<2.f*radius||!validVelocity(center))return;
+    float extension=height*FloorSupportExtension;
+    Vec3 newCenter=center+Vec3{0,-extension*.5f,0};
+    float newHeight=height+extension;
+    // Write the extension before enabling the capsule. No teleport,
+    // extra force, gravity change or continuous position correction.
+    if(!checkedSet(cap,"set_height",newHeight)||
+       !checkedSet(cap,"set_center",newCenter)||
+       std::abs(get<float>(cap,"get_height")-newHeight)>.001f||
+       length(get<Vec3>(cap,"get_center")+newCenter*(-1.f))>.001f){
+        checkedSet(cap,"set_center",center);checkedSet(cap,"set_height",height);
+        LOG("Floor support extension rejected; original geometry restored");return;
+    }
+    floorSupport={cap,height,newHeight,center,newCenter};
+    LOG("Floor support extended downward %.3f local units (height %.3f to %.3f)",extension,height,newHeight);
+}
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
     endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;jumpCooldown=0;clearPendingJump();
     // Restore geometry before reinitializing the original locomotion.
+    restoreFloorSupport();
     if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
     if(active&&(neutralize||reinitialize)&&alive(p)){
         auto body=field<void*>(p,"playerRigidBody");
@@ -1487,7 +1534,7 @@ static void updated(void* p,const void* info){
     if(!active&&!manualOff&&!chord&&MonoClock::now()>=activateAfter&&(in.present||bridgeTime>.35f||(in.bits&(64|8|32))||(actionEdges&(1|2|4|8|16|32|64)))){
         if(!method(api.object_get_class(body),"set_linearVelocity",1)||!method(api.object_get_class(head),"get_forward",0)){origUpdate(p,info);return;}
         origEnabled=get<bool>(cap,"get_enabled");origTrigger=get<bool>(cap,"get_isTrigger");
-        savedCollider=cap;colliderSaved=true;set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
+        savedCollider=cap;colliderSaved=true;extendFloorSupport(cap);set(cap,"set_enabled",true);set(cap,"set_isTrigger",false);
         pitch=get<Vec3>(head,"get_localEulerAngles").x;if(pitch>180)pitch-=360;
         active=true;nativeMode=in.present;sprint=crouch=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
