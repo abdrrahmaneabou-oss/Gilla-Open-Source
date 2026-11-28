@@ -15,6 +15,7 @@
 #include <vector>
 #include <cstdio>
 #include <iterator>
+#include <atomic>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO,"GillaXbox",__VA_ARGS__)
 struct Vec2 { float x=0,y=0; };
@@ -116,6 +117,8 @@ struct Api {
     void*(*class_get_methods)(void*,void**);
     const char*(*method_get_name)(const void*);
     bool(*method_is_generic)(const void*);
+    int32_t(*class_value_size)(void*,uint32_t*);
+    uint32_t(*method_get_flags)(const void*,uint32_t*);
     uint32_t(*method_get_param_count)(const void*);
     const void*(*method_get_param)(const void*,uint32_t);
     char*(*type_get_name)(const void*);
@@ -147,24 +150,19 @@ static void* prefsClass=nullptr;
 static void* freecamClass=nullptr;
 static void* killcamClass=nullptr;
 static void* baseCam=nullptr;
-static void* presentationObject=nullptr;
-static void* presentationCam=nullptr;
-static int originalStereoEye=0;
-static bool stereoEyeChanged=false;
-static void* originalUrpData=nullptr;
-static bool originalUrpXrChanged=false;
-static void* urpCameraDataClass=nullptr;
-static void* xrSettingsClass=nullptr;
-static void* viewTransform=nullptr;
-static int baseMask=0;
-static bool maskSaved=false,thirdWanted=false,prefsLoaded=false,viewArmed=false;
-static bool viewMoved=false,viewMatrix=false,viewStereo=false;
-static Vec3 viewBaseLocal{},viewLastLocal{},viewSafe{};
+static bool thirdWanted=false,prefsLoaded=false,viewArmed=false;
+static Vec3 viewSafe{};
 static float viewBlend=0;
 static const char* viewState="FIRST PERSON";
 using MonoClock=std::chrono::steady_clock;
 static MonoClock::time_point viewRetryAt{};
-static void deferViewRetry(){viewRetryAt=MonoClock::now()+std::chrono::seconds(2);}
+static MonoClock::time_point viewRequestedAt{};
+static std::atomic<int> renderRoute{0}; // 1 camera stack, 2 pipeline
+static std::atomic<unsigned> renderCalls{0};
+static unsigned thirdDraws=0;
+static thread_local bool viewUnityThread=false;
+static thread_local void* scopedCamera=nullptr;
+static bool viewFailureReported=false;
 static constexpr float ViewDuration=.25f, ViewDistance=2.4f, ViewHeight=.45f;
 static constexpr int MirrorOnlyLayer=1<<10, FirstPersonLayer=1<<9;
 static void* cameraCast=nullptr;
@@ -312,45 +310,23 @@ static float length(Vec3 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);}
 static void viewStatus(const char* state){
     if(std::strcmp(viewState,state)){viewState=state;LOG("VIEW: %s",state);}
 }
-static void restoreCameraPosition(){
-    if(viewMoved&&alive(viewTransform)){
-        auto now=get<Vec3>(viewTransform,"get_localPosition");
-        // If original tracking already replaced our offset, leave it alone.
-        if(length(now+viewLastLocal*(-1.f))<.001f)set(viewTransform,"set_localPosition",viewBaseLocal);
-    }
-    viewMoved=false;
-}
-static void restoreOriginalEye(){
-    if(stereoEyeChanged&&alive(baseCam))set(baseCam,"set_stereoTargetEye",originalStereoEye);
-    if(originalUrpXrChanged&&alive(originalUrpData))set(originalUrpData,"set_allowXRRendering",true);
-    stereoEyeChanged=originalUrpXrChanged=false;originalUrpData=nullptr;
-}
 static void destroyThird(){
-    if(alive(presentationCam))set(presentationCam,"set_enabled",false);
-    restoreOriginalEye();
-    if(alive(presentationObject)){void* a[]={presentationObject};invoke(method(objectClass,"Destroy",1),nullptr,a);}
-    presentationObject=nullptr;presentationCam=nullptr;
-    restoreCameraPosition();
-    if(alive(baseCam)){
-        if(viewMatrix)call(baseCam,"ResetWorldToCameraMatrix");
-        if(viewStereo)call(baseCam,"ResetStereoViewMatrices");
-        if(maskSaved)set(baseCam,"set_cullingMask",baseMask);
-    }
-    baseCam=nullptr;viewTransform=nullptr;maskSaved=viewMatrix=viewStereo=false;
-    viewBlend=0;viewSafe={};
+    // The scoped render hook restores the real camera before returning.
+    // Outside that scope there are no modified transforms or XR settings.
+    baseCam=nullptr;viewBlend=0;viewSafe={};viewRequestedAt={};
 }
 static void loadView(){
     if(prefsLoaded)return;
     prefsLoaded=true;
     // Use a new preference key; never boot into the failed legacy camera mode.
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView09");
+    auto key=api.string_new("GillaXboxView11");
     int def=0;void* a[]={key,&def};
     thirdWanted=unbox<int>(invoke(method(prefsClass,"GetInt",2),nullptr,a))!=0;
 }
 static void saveView(){
     if(!prefsClass||!api.string_new)return;
-    auto key=api.string_new("GillaXboxView09");
+    auto key=api.string_new("GillaXboxView11");
     int value=thirdWanted?1:0;void* a[]={key,&value};
     invoke(method(prefsClass,"SetInt",2),nullptr,a);
     // Unity flushes PlayerPrefs on normal app lifecycle; no synchronous
@@ -358,7 +334,7 @@ static void saveView(){
 }
 static bool blocked(Vec3 from,Vec3 dir,float distance){
     // Same solid layer exclusions used by KillCam; never look through walls.
-    float radius=.12f;int mask=~0x1704,ignore=1;
+    float radius=.12f;int mask=~0x1F34,ignore=1;
     if(cameraCast){
         void* a[]={&from,&radius,&dir,&distance,&mask,&ignore};
         auto answer=invoke(cameraCast,nullptr,a);if(answer)return unbox<bool>(answer);
@@ -381,104 +357,110 @@ static Vec3 safeOffset(Vec3 origin,Vec3 offset){
     }
     return dir*std::max(0.f,lo-.08f);
 }
-// Dedicated presentation camera: the XR renderer receives a real Transform,
-// not a per-eye matrix override. The original tagged gameplay camera stays
-// enabled and at the real head. In XR only, transfer its eye output to the
-// new untagged camera; restore the original eye mask on every exit.
+// Keep the exact original Camera, XR target, URP renderer and camera stack.
+// Offset its real transform before URP constructs XRLayout / culling data;
+// restore it on every return. No second camera or persistent matrix override.
 template<typename T> static bool checkedSet(void* o,const char* name,T value){
     if(!o)return false;auto m=method(api.object_get_class(o),name,1);if(!m)return false;
     void* a[]={&value};void* ex=nullptr;api.runtime_invoke(m,o,a,&ex);return ex==nullptr;
 }
-static bool createPresentation(void* original){
-    if(!alive(original)||!cameraClass||!gameObjectClass||!api.object_new||
-       !api.class_get_type||!api.type_get_object||!api.string_new)return false;
-    auto add=exact(gameObjectClass,"AddComponent",{"System.Type"});
-    auto ctor=exact(gameObjectClass,".ctor",{"System.String"});
-    auto copy=exact(cameraClass,"CopyFrom",{"UnityEngine.Camera"});
-    if(!add||!ctor||!copy)return false;
-    presentationObject=api.object_new(gameObjectClass);
-    if(!presentationObject)return false;
-    auto name=api.string_new("GillaXboxPresentation09");void* ca[]={name};invoke(ctor,presentationObject,ca);
-    if(!alive(presentationObject))return false;
-    // New object is untagged. Disable it during component setup.
-    bool off=false;void* oa[]={&off};call(presentationObject,"SetActive",1,oa);
-    // No cloned rig, AudioListener, TrackedPose or network component.
-    auto type=api.type_get_object(api.class_get_type(cameraClass));
-    if(!type)return false;
-    void* aa[]={type};presentationCam=invoke(add,presentationObject,aa);
-    if(!alive(presentationCam))return false;
-    if(!checkedSet(presentationCam,"set_enabled",false))return false;
-    void* cp[]={original};void* ex=nullptr;api.runtime_invoke(copy,presentationCam,cp,&ex);
-    if(ex)return false;
-    if(!checkedSet(presentationCam,"set_enabled",false))return false;
-    // CopyFrom does not copy URP's separate component. Explicitly configure
-    // a Base camera, and explicitly opt into XR when that API exists.
-    if(urpCameraDataClass){
-        auto urpType=api.type_get_object(api.class_get_type(urpCameraDataClass));
-        if(urpType){
-            void* ua[]={urpType};
-            auto data=invoke(add,presentationObject,ua);
-            if(alive(data)){
-                checkedSet(data,"set_renderType",0);
-                checkedSet(data,"set_allowXRRendering",true);
-            }
+struct ScopedView {
+    void* cam=nullptr;void* tr=nullptr;void* parent=nullptr;
+    Vec3 originalLocal{},originalWorld{};int originalMask=0;
+    bool moved=false,maskChanged=false,entered=false;
+    explicit ScopedView(void* candidate){
+        if(!viewUnityThread||scopedCamera||!active||candidate!=baseCam||!candidate||
+           length(viewSafe)<.02f)return;
+        if(!alive(candidate)||!get<bool>(candidate,"get_enabled"))return;
+        cam=candidate;tr=transform(cam);
+        if(!alive(tr))return;
+        auto local=call(tr,"get_localPosition"),world=call(tr,"get_position"),mask=call(cam,"get_cullingMask");
+        if(!local||!world||!mask)return;
+        originalLocal=unbox<Vec3>(local);originalWorld=unbox<Vec3>(world);originalMask=unbox<int>(mask);
+        auto wanted=originalWorld+viewSafe;
+        if(!finite(wanted.x)||!finite(wanted.y)||!finite(wanted.z))return;
+        parent=call(tr,"get_parent");
+        // Set the guard before the write, so failure also restores the pose.
+        moved=true;
+        if(!checkedSet(tr,"set_position",wanted)||length(get<Vec3>(tr,"get_position")+wanted*(-1.f))>.025f){
+            viewStatus("VIEW FAILED / RENDER TRANSFORM");return;
+        }
+        int wantedMask=length(viewSafe)>.40f?(originalMask|MirrorOnlyLayer)&~FirstPersonLayer:originalMask;
+        if(wantedMask!=originalMask){
+            maskChanged=true;
+            if(!checkedSet(cam,"set_cullingMask",wantedMask)){viewStatus("VIEW FAILED / MASK");return;}
+        }
+        scopedCamera=cam;entered=true;
+    }
+    void restore(){
+        if(maskChanged&&alive(cam))checkedSet(cam,"set_cullingMask",originalMask);
+        if(moved&&alive(tr)){
+            bool sameParent=call(tr,"get_parent")==parent;
+            bool restored=sameParent?checkedSet(tr,"set_localPosition",originalLocal):checkedSet(tr,"set_position",originalWorld);
+            if(!restored){LOG("VIEW restore failed; trying original world pose");checkedSet(tr,"set_position",originalWorld);}
+        }
+        if(entered)scopedCamera=nullptr;
+        moved=maskChanged=entered=false;
+    }
+    ~ScopedView(){restore();}
+    void beforeOriginal(){
+        if(!entered)restore();
+    }
+    void completed(){
+        if(!entered)return;
+        ++thirdDraws;
+        if(thirdDraws==1){
+            LOG("VIEW actual original camera render completed route=%d offset=%.2f mask=%d",renderRoute.load(),length(viewSafe),originalMask);
+            viewStatus("THIRD PERSON / ORIGINAL RENDER");
         }
     }
-    bool xrActive=get<bool>(original,"get_stereoEnabled")||
-        unbox<bool>(invoke(method(xrSettingsClass,"get_isDeviceActive",0),nullptr));
-    auto eyeValue=call(original,"get_stereoTargetEye");
-    if(xrActive&&!eyeValue)return false;
-    originalStereoEye=unbox<int>(eyeValue,3);
-    if(!checkedSet(presentationCam,"set_depth",get<float>(original,"get_depth")+10.f))return false;
-    checkedSet(presentationCam,"set_clearFlags",2); // SolidColor: no original scene bleed-through
-    checkedSet(presentationCam,"set_nearClipPlane",.035f);
-    if(xrActive&&!checkedSet(presentationCam,"set_stereoTargetEye",3))return false;
-    if(xrActive&&get<int>(presentationCam,"get_stereoTargetEye",-1)!=3)return false;
-    LOG("VIEW presentation prepared XR=%d original eye=%d",xrActive,originalStereoEye);
-    return true;
+};
+// Unity 6000.3 uses an IntPtr plus AtomicSafetyHandle in this context.
+// Confirm its actual IL2CPP value size and alignment before hooking;
+// ARM64 passes non-HFA structs of >16 bytes indirectly by value.
+template<size_t N> struct alignas(8) RenderContext { unsigned char data[N]; };
+template<size_t N> using StackFn=void(*)(RenderContext<N>,void*,bool,const void*);
+template<size_t N> using PipelineFn=void(*)(void*,RenderContext<N>,void*,const void*);
+template<size_t N> static StackFn<N> originalStack=nullptr;
+template<size_t N> static PipelineFn<N> originalPipeline=nullptr;
+template<size_t N> static void renderedStack(RenderContext<N> ctx,void* camera,bool last,const void* info){
+    renderCalls.fetch_add(1,std::memory_order_relaxed);
+    if(!viewUnityThread||!active||camera!=baseCam||length(viewSafe)<.02f){
+        originalStack<N>(ctx,camera,last,info);return;
+    }
+    ScopedView scope(camera);scope.beforeOriginal();
+    originalStack<N>(ctx,camera,last,info);scope.completed();
 }
-static bool presentFrom(void* original,void* head,Vec3 offset,int mask){
-    auto tr=transform(presentationCam);
-    if(!alive(tr))return false;
-    auto pos=get<Vec3>(head,"get_position")+offset;
-    auto rot=get<Quat>(head,"get_rotation");
-    if(!checkedSet(tr,"set_position",pos)||!checkedSet(tr,"set_rotation",rot)||
-       !checkedSet(presentationCam,"set_cullingMask",mask))return false;
-    if(length(get<Vec3>(tr,"get_position")+pos*(-1.f))>.025f)return false;
-    if(!get<bool>(presentationCam,"get_enabled")){
-        bool xrActive=get<bool>(original,"get_stereoEnabled")||
-            unbox<bool>(invoke(method(xrSettingsClass,"get_isDeviceActive",0),nullptr));
-        bool on=true;void* oa[]={&on};call(presentationObject,"SetActive",1,oa);
-        if(!checkedSet(presentationCam,"set_enabled",true)||!get<bool>(presentationCam,"get_enabled"))return false;
-        if(xrActive&&originalStereoEye!=0){
-            // Keep Camera.main valid for gameplay queries. Remove only its
-            // stereo output after the replacement is fully configured.
-            stereoEyeChanged=true;
-            if(!checkedSet(original,"set_stereoTargetEye",0)||get<int>(original,"get_stereoTargetEye",-1)!=0)return false;
-            // URP can independently decide whether a camera participates in XR.
-            // Change only a verified existing setting, never add data to the rig.
-            if(urpCameraDataClass){
-                auto go=call(original,"get_gameObject");
-                auto getComponent=exact(gameObjectClass,"GetComponent",{"System.Type"});
-                auto urpType=api.type_get_object(api.class_get_type(urpCameraDataClass));
-                if(go&&getComponent&&urpType){
-                    void* ua[]={urpType};auto data=invoke(getComponent,go,ua);
-                    if(alive(data)&&get<bool>(data,"get_allowXRRendering")){
-                        originalUrpData=data;originalUrpXrChanged=true;
-                        if(!checkedSet(data,"set_allowXRRendering",false))return false;
-                    }
-                }
-            }
-        }
-        LOG("VIEW physical camera enabled, XR=%d",xrActive);
+template<size_t N> static void renderedPipeline(void* self,RenderContext<N> ctx,void* cameras,const void* info){
+    renderCalls.fetch_add(1,std::memory_order_relaxed);
+    if(!viewUnityThread||!active||!baseCam||length(viewSafe)<.02f){
+        originalPipeline<N>(self,ctx,cameras,info);return;
     }
-    return true;
+    ScopedView scope(baseCam);scope.beforeOriginal();
+    originalPipeline<N>(self,ctx,cameras,info);scope.completed();
+}
+// URP can late-latch the tracked headset over the render pose. Suppress
+// only the matching Begin/End pair for this one scoped third-person draw.
+using LateFn=void(*)(void*,void*,const void*);
+static LateFn originalLateBegin=nullptr,originalLateEnd=nullptr;
+static std::atomic<bool> pairedLateHooks{false};
+static thread_local void* skippedLatePass=nullptr;
+static void lateBegin(void* camera,void* pass,const void* info){
+    if(pairedLateHooks.load()&&scopedCamera==camera&&camera&&pass){skippedLatePass=pass;return;}
+    originalLateBegin(camera,pass,info);
+}
+static void lateEnd(void* camera,void* pass,const void* info){
+    if(pairedLateHooks.load()&&scopedCamera==camera&&camera&&pass&&skippedLatePass==pass){skippedLatePass=nullptr;return;}
+    originalLateEnd(camera,pass,info);
 }
 static void renderView(void* head,float dt,bool advance){
     if(!active)return;
+    viewUnityThread=true;
+    if(!advance)return; // rendering hook owns all camera writes
     loadView();
     if(!thirdWanted&&viewBlend<=0.f){if(baseCam)destroyThird();viewStatus("FIRST PERSON");return;}
-    if(MonoClock::now()<viewRetryAt||!alive(head))return;
+    if(!renderRoute.load()){viewStatus("UNAVAILABLE / URP RENDER HOOK");return;}
+    if(!alive(head)){destroyThird();return;}
     void* kill=nullptr;
     if(killcamClass&&api.field_static_get_value){
         auto f=cachedField(killcamClass,"Local");
@@ -486,35 +468,29 @@ static void renderView(void* head,float dt,bool advance){
     }
     if((alive(kill)&&get<bool>(kill,"get_Busy"))||
        unbox<bool>(invoke(method(freecamClass,"get_On",0),nullptr))){
-        if(baseCam)destroyThird();viewStatus("SUSPENDED / ORIGINAL CAMERA");return;
+        destroyThird();viewStatus("SUSPENDED / ORIGINAL CAMERA");return;
     }
     auto original=invoke(method(cameraClass,"get_main",0),nullptr);
     if(!alive(original)||!get<bool>(original,"get_enabled")){
-        if(baseCam)destroyThird();deferViewRetry();viewStatus("WAITING / MAIN CAMERA");return;
+        destroyThird();viewStatus("WAITING / MAIN CAMERA");return;
     }
-    if(baseCam&&baseCam!=original)destroyThird();
-    if(!baseCam){baseCam=original;baseMask=get<int>(original,"get_cullingMask",-1);}
-    if(!cameraCast&&!menuRay){destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / COLLISION API");return;}
-    if(advance){
-        viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
-        if(!thirdWanted&&viewBlend<=0.f){destroyThird();viewStatus("FIRST PERSON");return;}
-        float t=viewBlend*viewBlend*(3.f-2.f*viewBlend);
-        Vec3 forward=get<Vec3>(head,"get_forward"),up=get<Vec3>(head,"get_up");
-        viewSafe=safeOffset(get<Vec3>(head,"get_position"),(forward*(-ViewDistance)+up*ViewHeight)*t);
-    }
-    if(length(viewSafe)<.02f){
-        if(alive(presentationCam))set(presentationCam,"set_enabled",false);
-        restoreOriginalEye();
-        viewStatus("THIRD PERSON / CLOSE TO WALL");return;
-    }
-    if(!alive(presentationCam)&&!createPresentation(original)){
-        destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / PHYSICAL CAMERA CREATE");return;
-    }
-    int mask=length(viewSafe)>.40f?(baseMask|MirrorOnlyLayer)&~FirstPersonLayer:baseMask;
-    if(!mask||!presentFrom(original,head,viewSafe,mask)){
-        destroyThird();deferViewRetry();viewStatus("UNAVAILABLE / PHYSICAL CAMERA WRITE");return;
-    }
-    viewStatus("THIRD PERSON / PHYSICAL CAMERA");
+    if(baseCam!=original){baseCam=original;viewBlend=0;thirdDraws=0;viewFailureReported=false;viewRequestedAt=MonoClock::now();}
+    if(!cameraCast&&!menuRay){viewSafe={};viewStatus("UNAVAILABLE / COLLISION API");return;}
+    viewBlend=clamp(viewBlend+(thirdWanted?1.f:-1.f)*dt/ViewDuration,0,1);
+    if(!thirdWanted&&viewBlend<=0.f){destroyThird();viewStatus("FIRST PERSON");return;}
+    auto tr=transform(original);
+    if(!alive(tr)){destroyThird();viewStatus("WAITING / CAMERA TRANSFORM");return;}
+    auto raw=call(tr,"get_position");if(!raw){viewSafe={};return;}
+    float t=viewBlend*viewBlend*(3.f-2.f*viewBlend);
+    Vec3 forward=get<Vec3>(head,"get_forward"),up=get<Vec3>(head,"get_up");
+    viewSafe=safeOffset(unbox<Vec3>(raw),(forward*(-ViewDistance)+up*ViewHeight)*t);
+    if(length(viewSafe)<.02f){viewStatus("THIRD PERSON / CLOSE TO WALL");return;}
+    if(!thirdDraws){
+        viewStatus("THIRD PERSON / WAITING FOR RENDER");
+        if(!viewFailureReported&&viewRequestedAt!=MonoClock::time_point{}&&MonoClock::now()-viewRequestedAt>std::chrono::seconds(1)){
+            viewFailureReported=true;LOG("VIEW no scoped draw: route=%d allRenderCalls=%u offset=%.2f",renderRoute.load(),renderCalls.load(),length(viewSafe));
+        }
+    }else viewStatus("THIRD PERSON / ORIGINAL RENDER");
 }
 // Menu interactions use original world buttons and their existing Click handlers.
 struct MenuChoice{void* obj;int id;Vec3 pos;Vec3 screen;float range;bool back;};
@@ -1446,7 +1422,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 10 HAND RELEASE native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 11 RENDER SCOPE native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1503,9 +1479,9 @@ static void updated(void* p,const void* info){
     loadView();
     unsigned viewEdges=actionEdges&32u;
     if(viewEdges&&!suppressActions&&!chord){
-        thirdWanted=!thirdWanted;viewRetryAt=MonoClock::time_point{};saveView();
+        thirdWanted=!thirdWanted;viewRetryAt=MonoClock::time_point{};viewRequestedAt=MonoClock::now();thirdDraws=0;viewFailureReported=false;saveView();
         result(viewEdges,thirdWanted?"THIRD PERSON requested":"FIRST PERSON requested");
-        LOG("View button mask=%X target=%s",viewEdges,thirdWanted?"third person":"first person");
+        LOG("VIEW RB edge native=%d unity=%d joystick=%d route=%d target=%s",bool((nativeBits|queuedNative)&32),bool(unityBits&32),bool(joystickBits&32),renderRoute.load(),thirdWanted?"third person":"first person");
     }else if(viewEdges)result(viewEdges,"VIEW suppressed / MENU");
     // Trigger-held aim: each trigger changes only its corresponding stick.
     // A small hysteresis prevents switching on/off around the resting value.
@@ -1710,7 +1686,8 @@ static void posed(void* p,const void* info){
         auto localHead=localPlayer?transform(field<void*>(localPlayer,"headCollider")):nullptr;
         // Hand collision and positioning run once per Player.Update only.
         // Rendering callbacks must not repeat physics queries.
-        if(baseCam&&localHead&&head==localHead)renderView(head,0,false);
+        // Camera offset now belongs exclusively to the actual URP render scope.
+        (void)localHead;
     }
 }
 static bool pressed(const void* info){
@@ -1729,6 +1706,67 @@ template<class T> static bool hook(void* c,const char* name,int n,T replacement,
     int rc=stub?0:shadowhook_get_errno();
     LOG("Hook %s result=%d",name,rc);return stub!=nullptr;
 }
+// Install only exact managed methods with verified return/argument ABI.
+// If the expected camera-stack method was stripped, use the exact list-based
+// Render override. Do not hook both routes and apply the offset twice.
+template<class T> static bool hookResolved(void* m,const char* label,T replacement,T* original){
+    if(!m)return false;
+    auto address=*reinterpret_cast<void**>(m);Dl_info di{};
+    if(!address||!dladdr(address,&di)||!di.dli_fname||!std::strstr(di.dli_fname,"libil2cpp.so"))return false;
+    void* stub=shadowhook_hook_func_addr(address,reinterpret_cast<void*>(replacement),reinterpret_cast<void**>(original));
+    LOG("VIEW hook %s result=%d",label,stub?0:shadowhook_get_errno());return stub!=nullptr;
+}
+static bool staticMethod(void* m,bool expected){
+    if(!m||!api.method_get_flags)return false;
+    uint32_t impl=0;return bool(api.method_get_flags(m,&impl)&0x10)==expected;
+}
+template<size_t N> static int installRenderSize(void* stack,void* pipeline){
+    if(staticMethod(stack,true)&&hookResolved(stack,"RenderCameraStack",renderedStack<N>,&originalStack<N>))return 1;
+    if(staticMethod(pipeline,false)&&hookResolved(pipeline,"Render(List<Camera>)",renderedPipeline<N>,&originalPipeline<N>))return 2;
+    return 0;
+}
+static void installViewHook(){
+    if(!api.class_value_size||!api.method_get_flags||!api.class_get_methods||
+       !api.method_get_name||!api.method_get_param_count||!api.method_get_param||
+       !api.type_get_name||!api.free_mem){LOG("VIEW runtime ABI metadata unavailable");return;}
+    auto context=klass("UnityEngine.Rendering","ScriptableRenderContext");
+    auto urp=klass("UnityEngine.Rendering.Universal","UniversalRenderPipeline");
+    if(!context||!urp){LOG("VIEW URP or context class unavailable");return;}
+    uint32_t alignment=0;int32_t size=api.class_value_size(context,&alignment);
+    if(alignment!=8||(size!=8&&size!=16&&size!=24&&size!=32)){
+        LOG("VIEW unexpected render context ABI size=%d alignment=%u",size,alignment);return;
+    }
+    auto stack=exact(urp,"RenderCameraStack",{"UnityEngine.Rendering.ScriptableRenderContext","UnityEngine.Camera","System.Boolean"});
+    void* pipeline=nullptr;void* it=nullptr;
+    while(auto m=api.class_get_methods(urp,&it)){
+        if(std::strcmp(api.method_get_name(m),"Render")||api.method_get_param_count(m)!=2)continue;
+        char* a=api.type_get_name(api.method_get_param(m,0));
+        char* b=api.type_get_name(api.method_get_param(m,1));
+        bool match=a&&b&&!std::strcmp(a,"UnityEngine.Rendering.ScriptableRenderContext")&&
+            std::strstr(b,"System.Collections.Generic.List")&&std::strstr(b,"UnityEngine.Camera");
+        if(a)api.free_mem(a);if(b)api.free_mem(b);
+        if(match){pipeline=m;break;}
+    }
+    int route=0;
+    switch(size){
+        case 8:route=installRenderSize<8>(stack,pipeline);break;
+        case 16:route=installRenderSize<16>(stack,pipeline);break;
+        case 24:route=installRenderSize<24>(stack,pipeline);break;
+        case 32:route=installRenderSize<32>(stack,pipeline);break;
+    }
+    renderRoute.store(route);
+    LOG("VIEW URP route=%d context=%d alignment=%u",route,size,alignment);
+    if(!route)return;
+    auto xr=klass("UnityEngine.Rendering.Universal","XRSystemUniversal");
+    auto begin=exact(xr,"BeginLateLatching",{"UnityEngine.Camera","UnityEngine.Rendering.Universal.XRPassUniversal"});
+    auto end=exact(xr,"EndLateLatching",{"UnityEngine.Camera","UnityEngine.Rendering.Universal.XRPassUniversal"});
+    if(staticMethod(begin,true)&&staticMethod(end,true)){
+        bool first=hookResolved(begin,"BeginLateLatching",lateBegin,&originalLateBegin);
+        bool second=first&&hookResolved(end,"EndLateLatching",lateEnd,&originalLateEnd);
+        pairedLateHooks.store(first&&second);
+    }
+    LOG("VIEW paired late-latching guard=%d",pairedLateHooks.load());
+}
 static void install(){
     for(int tries=0;tries<240;++tries){
         void* lib=dlopen("libil2cpp.so",RTLD_NOW|RTLD_NOLOAD);
@@ -1744,6 +1782,7 @@ static void install(){
         OPTIONAL(class_get_type,"class_get_type");OPTIONAL(type_get_object,"type_get_object");
         OPTIONAL(class_get_methods,"class_get_methods");OPTIONAL(method_get_name,"method_get_name");OPTIONAL(method_is_generic,"method_is_generic");
         OPTIONAL(method_get_param_count,"method_get_param_count");OPTIONAL(method_get_param,"method_get_param");
+        OPTIONAL(class_value_size,"class_value_size");OPTIONAL(method_get_flags,"method_get_flags");
         OPTIONAL(type_get_name,"type_get_name");OPTIONAL(free_mem,"free");
         OPTIONAL(array_length,"array_length");OPTIONAL(string_length,"string_length");OPTIONAL(string_chars,"string_chars");
 #undef OPTIONAL
@@ -1771,8 +1810,6 @@ static void install(){
         xrTrackingClass=klass("UnityEngine.XR","InputTracking");
         xrDevicesClass=klass("UnityEngine.XR","InputDevices");
         cameraClass=klass("UnityEngine","Camera");
-        urpCameraDataClass=klass("UnityEngine.Rendering.Universal","UniversalAdditionalCameraData");
-        xrSettingsClass=klass("UnityEngine.XR","XRSettings");
         gameObjectClass=klass("UnityEngine","GameObject");
         objectClass=klass("UnityEngine","Object");
         physicsClass=klass("UnityEngine","Physics");
@@ -1806,6 +1843,7 @@ static void install(){
             hook(lampClass,"Pressed",0,pressed,&origPressed);
             if(!hook(handsClass,"Grip",2,controllerGrip,&origGripRead))LOG("WARNING: original XR grip may still affect Xbox grip");
             if(!hook(handsClass,"LateUpdate",0,handsLate,&origHandsLate))LOG("WARNING: empty hand finger animation may be unavailable");
+            installViewHook();
         }
         if(thread)api.thread_detach(thread);
         LOG("Native controller initialization %s",ok?"complete":"failed");return;
@@ -1814,5 +1852,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 10 HAND RELEASE native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 11 RENDER SCOPE native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
