@@ -20,7 +20,7 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
-    private static final String BUILD="XBOX CONTROL 07";
+    private static final String BUILD="XBOX CONTROL 07 STABLE";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
@@ -57,7 +57,7 @@ public final class PadBridge {
         activity = new WeakReference<>(a);
         nativeUiInit();
         lastEngineReport=0;engineReport="Engine: waiting for Unity update";
-        uiHandler.removeCallbacks(watchdog);uiHandler.post(watchdog);
+        uiHandler.removeCallbacks(watchdog); // diagnostic panel intentionally disabled
         // Keep the previously working onCreate injection. Only show the
         // version once Android has finished constructing the activity.
         uiHandler.postDelayed(()->{
@@ -78,7 +78,7 @@ public final class PadBridge {
     }
     public static synchronized void clear() {
         keyStates.clear();hats.clear();motionStates.clear();knownKeys.clear();java.util.Arrays.fill(axisDevices,-1);
-        if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
+        sentValid=false;if (loaded) nativeClear(); menuHud(false,-1,-1,0,0);
     }
     private static synchronized void removeDevice(int id) {
         keyStates.delete(id); hats.delete(id); motionStates.remove(id);knownKeys.delete(id);
@@ -89,13 +89,22 @@ public final class PadBridge {
     private static int combined(SparseIntArray values){
         int bits=0;for(int i=0;i<values.size();i++)bits|=values.valueAt(i);return bits;
     }
+    private static final float[] sentAxes=new float[6];
+    private static int sentFlags,sentButtons,sentKnown,sentSequence,sentRaw;
+    private static boolean sentValid;
     private static void publishButtons(){
         // All axes, held buttons and the raw sequence enter native code as one snapshot.
         float[] l=motionStates.get(axisDevices[0]),r=motionStates.get(axisDevices[1]),lt=motionStates.get(axisDevices[2]),rt=motionStates.get(axisDevices[3]);
         int b=combined(keyStates),knownBits=combined(knownKeys);
         int flags=(l!=null?1:0)|(r!=null?2:0)|(lt!=null||(knownBits&L2)!=0?4:0)|(rt!=null||(knownBits&R2)!=0?8:0);
-        nativeState(l==null?0:l[0],l==null?0:l[1],r==null?0:r[2],r==null?0:r[3],
-          Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0),flags,b|combined(hats),knownBits,keyCount,rawBit);
+        float x=l==null?0:l[0],y=l==null?0:l[1],rx=r==null?0:r[2],ry=r==null?0:r[3];
+        float left=Math.max(lt==null?0:lt[4],(b&L2)!=0?1:0),right=Math.max(rt==null?0:rt[5],(b&R2)!=0?1:0);
+        int bits=b|combined(hats);
+        if(sentValid&&sentFlags==flags&&sentButtons==bits&&sentKnown==knownBits&&sentSequence==keyCount&&sentRaw==rawBit&&
+           sentAxes[0]==x&&sentAxes[1]==y&&sentAxes[2]==rx&&sentAxes[3]==ry&&sentAxes[4]==left&&sentAxes[5]==right)return;
+        nativeState(x,y,rx,ry,left,right,flags,bits,knownBits,keyCount,rawBit);
+        sentValid=true;sentFlags=flags;sentButtons=bits;sentKnown=knownBits;sentSequence=keyCount;sentRaw=rawBit;
+        sentAxes[0]=x;sentAxes[1]=y;sentAxes[2]=rx;sentAxes[3]=ry;sentAxes[4]=left;sentAxes[5]=right;
     }
     private static boolean pad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD ||
@@ -129,9 +138,14 @@ public final class PadBridge {
             |(has(e,MotionEvent.AXIS_LTRIGGER)||has(e,MotionEvent.AXIS_BRAKE)?4:0)
             |(has(e,MotionEvent.AXIS_RTRIGGER)||has(e,MotionEvent.AXIS_GAS)?8:0);
         for(int i=0;i<4;i++)if((flags&(1<<i))!=0)axisDevices[i]=motionDevice;
-        motionStates.put(motionDevice,new float[]{axis(e,MotionEvent.AXIS_X),-axis(e,MotionEvent.AXIS_Y),axis(e,rx),-axis(e,ry),
-            Math.max(trigger(e,MotionEvent.AXIS_LTRIGGER),trigger(e,MotionEvent.AXIS_BRAKE)),
-            Math.max(trigger(e,MotionEvent.AXIS_RTRIGGER),trigger(e,MotionEvent.AXIS_GAS)),flags});
+        // Reuse the device's existing sample instead of allocating a new array
+        // for every high-frequency stick/trigger event.
+        float[] sample=motionStates.get(motionDevice);
+        if(sample==null){sample=new float[7];motionStates.put(motionDevice,sample);}
+        sample[0]=axis(e,MotionEvent.AXIS_X);sample[1]=-axis(e,MotionEvent.AXIS_Y);
+        sample[2]=axis(e,rx);sample[3]=-axis(e,ry);
+        sample[4]=Math.max(trigger(e,MotionEvent.AXIS_LTRIGGER),trigger(e,MotionEvent.AXIS_BRAKE));
+        sample[5]=Math.max(trigger(e,MotionEvent.AXIS_RTRIGGER),trigger(e,MotionEvent.AXIS_GAS));sample[6]=flags;
         float hx=axis(e,MotionEvent.AXIS_HAT_X), hy=axis(e,MotionEvent.AXIS_HAT_Y);
         int next=(hx<-.5f?LEFT:0)|(hx>.5f?RIGHT:0)|(hy<-.5f?UP:0)|(hy>.5f?DOWN:0);
         if(has(e,MotionEvent.AXIS_HAT_X)&&has(e,MotionEvent.AXIS_HAT_Y)){knownKeys.put(motionDevice,knownKeys.get(motionDevice)|UP|DOWN|LEFT|RIGHT);hats.put(motionDevice,next);}
@@ -176,7 +190,7 @@ public final class PadBridge {
                 if(fresh){
                     rawBit=0;lastRawName=KeyEvent.keyCodeToString(e.getKeyCode());
                     android.util.Log.i("GillaXbox","Unmapped pad key="+e.getKeyCode()+" scan="+e.getScanCode());
-                    publishButtons();scheduleDiagnostic();
+                    publishButtons();
                 }
                 return false;
         }
@@ -186,7 +200,7 @@ public final class PadBridge {
         else if(e.getAction()==KeyEvent.ACTION_UP)buttons&=~bit;
         else return false;
         knownKeys.put(id,knownKeys.get(id)|bit);keyStates.put(id,buttons);publishButtons();
-        if(fresh)scheduleDiagnostic();
+        // No invisible diagnostic panel refresh.
         return false;
     }
     // Called from the Unity thread; Android draws only a noninteractive status overlay.

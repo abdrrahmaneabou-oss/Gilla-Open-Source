@@ -210,7 +210,19 @@ static void* localPlayer=nullptr;
 static unsigned previous=0;
 static float pitch=0,bridgeTime=0;
 static bool firstTick=true;
-static std::unordered_map<std::string,void*> methods;
+// Metadata cache: literal names have static lifetime, no per-frame string allocation.
+struct MetaKey {
+    void* klass;const char* name;int argc;
+    bool operator==(const MetaKey& b)const{return klass==b.klass&&argc==b.argc&&std::strcmp(name,b.name)==0;}
+};
+struct MetaHash {
+    size_t operator()(const MetaKey& k)const{
+        size_t h=reinterpret_cast<uintptr_t>(k.klass)^(size_t(k.argc)*16777619u);
+        for(const char* p=k.name;*p;p++)h=(h^static_cast<unsigned char>(*p))*16777619u;
+        return h;
+    }
+};
+static std::unordered_map<MetaKey,void*,MetaHash> methods,fields;
 
 static void* klass(const char* ns,const char* name){
     size_t n=0; auto d=api.domain_get(); if(!d)return nullptr;
@@ -219,7 +231,7 @@ static void* klass(const char* ns,const char* name){
 }
 static void* method(void* c,const char* name,int argc){
     if(!c)return nullptr;
-    std::string key=std::to_string(reinterpret_cast<uintptr_t>(c))+":"+name+":"+std::to_string(argc);
+    MetaKey key{c,name,argc};
     auto it=methods.find(key);if(it!=methods.end())return it->second;
     for(void* p=c;p;p=api.class_get_parent(p)){auto m=api.class_get_method_from_name(p,name,argc);if(m){methods.emplace(key,m);return m;}}
     methods.emplace(key,nullptr);return nullptr;
@@ -236,12 +248,18 @@ template<typename T> static T unbox(void* o,T fallback=T{}){
 }
 template<typename T> static T get(void* o,const char* n,T fallback=T{}){return unbox<T>(call(o,n),fallback);}
 template<typename T> static void set(void* o,const char* n,T v){void* a[]={&v};call(o,n,1,a);}
+static void* cachedField(void* c,const char* name){
+    if(!c)return nullptr;
+    MetaKey key{c,name,-1};auto it=fields.find(key);
+    if(it!=fields.end())return it->second;
+    auto f=api.class_get_field_from_name(c,name);fields.emplace(key,f);return f;
+}
 template<typename T> static T field(void* o,const char* n,T fallback=T{}){
-    if(!o)return fallback;auto f=api.class_get_field_from_name(api.object_get_class(o),n);if(!f)return fallback;
+    if(!o)return fallback;auto f=cachedField(api.object_get_class(o),n);if(!f)return fallback;
     T t{};api.field_get_value(o,f,&t);return t;
 }
 template<typename T> static void put(void* o,const char* n,T v){
-    if(!o)return;auto f=api.class_get_field_from_name(api.object_get_class(o),n);if(f)api.field_set_value(o,f,&v);
+    if(!o)return;auto f=cachedField(api.object_get_class(o),n);if(f)api.field_set_value(o,f,&v);
 }
 static void* transform(void* o){return call(o,"get_transform");}
 static bool alive(void* o){
@@ -416,7 +434,7 @@ static void renderView(void* head,float dt,bool advance){
     // Retain the game's ownership of death/freecam and never touch their cameras.
     void* kill=nullptr;
     if(killcamClass&&api.field_static_get_value){
-        auto f=api.class_get_field_from_name(killcamClass,"Local");
+        auto f=cachedField(killcamClass,"Local");
         if(f)api.field_static_get_value(f,&kill);
     }
     if((alive(kill)&&get<bool>(kill,"get_Busy"))||
@@ -727,7 +745,7 @@ static float dot(Vec3 a,Vec3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
 static void* localHands(){
     if(!handsClass||!api.field_static_get_value)return nullptr;
     void* you=nullptr;
-    if(auto f=api.class_get_field_from_name(handsClass,"you"))api.field_static_get_value(f,&you);
+    if(auto f=cachedField(handsClass,"you"))api.field_static_get_value(f,&you);
     return alive(you)?you:nullptr;
 }
 static void fingers(void* hands,int h,bool closed){
@@ -1071,23 +1089,26 @@ static bool climbHand(void* p,bool right,void* head,Vec3& at,Vec3& dir){
     at=hit.point+hit.normal*(.035f+.055f*std::max(0.f,std::cos(phase))*amount);
     dir=inward;return true;
 }
-static void hand(void* p,bool right,void* head){
+struct HandBasis {Vec3 pos,f,side,up;float arm;};
+static HandBasis sampleHands(void* p,void* head){
+    HandBasis b{get<Vec3>(head,"get_position"),normalized(get<Vec3>(head,"get_forward")),
+        normalized(get<Vec3>(head,"get_right"),{1,0,0}),normalized(get<Vec3>(head,"get_up"),{0,1,0}),
+        field<float>(p,"maxArmLength",1.5f)};
+    if(!finite(b.arm)||b.arm<=0)b.arm=1.5f;return b;
+}
+static void hand(void* p,bool right,void* head,const HandBasis& basis){
     if(!p||!head)return;
     auto t=field<void*>(p,right?"rightHandTransform":"leftHandTransform");
     auto follower=field<void*>(p,right?"rightHandFollower":"leftHandFollower");
     if(!t||!follower)return;
     const auto& aim=aims[right?1:0];
-    Vec3 h=get<Vec3>(head,"get_position");
-    Vec3 f=normalized(get<Vec3>(head,"get_forward"));
-    Vec3 side=normalized(get<Vec3>(head,"get_right"),{1,0,0});
-    Vec3 up=normalized(get<Vec3>(head,"get_up"),{0,1,0});
+    Vec3 h=basis.pos,f=basis.f,side=basis.side,up=basis.up;
     // Separate angular aim and analog radial extension; both hands retain
     // their individual aim while sticks are reassigned to walk/look.
     float y=aim.yaw*Rad, a=aim.pitch*Rad;
     Vec3 dir=normalized((f*std::cos(y)+side*std::sin(y))*std::cos(a)+up*std::sin(a));
     Vec3 shoulder=side*(right?.23f:-.23f)+Vec3{0,-.28f,0};
-    float arm=field<float>(p,"maxArmLength",1.5f);
-    if(!finite(arm)||arm<=0)arm=1.5f;
+    float arm=basis.arm;
     // Never extend past the original game's maximum head-to-hand distance.
     // Solve |shoulder + dir*d| <= arm for the forward distance d.
     float b=dot(shoulder,dir);
@@ -1115,6 +1136,16 @@ static void hand(void* p,bool right,void* head){
     }else set(follower,"set_position",target);
 }
 static void updated(void* p,const void* info){
+    using PerfClock=std::chrono::steady_clock;
+    const auto frameStart=PerfClock::now();
+    static auto prevFrameEnd=frameStart;
+    auto gap=std::chrono::duration<float,std::milli>(frameStart-prevFrameEnd).count();
+    if(gap>500.f)LOG("PERF gap between Player.Update calls %.1f ms",gap);
+    struct PerfEnd {
+        PerfClock::time_point start;PerfClock::time_point& end;
+        ~PerfEnd(){end=PerfClock::now();float ms=std::chrono::duration<float,std::milli>(end-start).count();
+            if(ms>40.f)LOG("PERF slow controller update %.1f ms",ms);}
+    } perfEnd{frameStart,prevFrameEnd};
     if(firstTick){firstTick=false;LOG("Player.Update reached on Unity thread");}
     if(!p){origUpdate(p,info);return;}
     if(p!=localPlayer){endClimb();restoreCrouch();resetGrip();closeMenu();destroyThird();resetHands();viewArmed=false;jumpBuffer=0;localPlayer=p;active=false;nativeMode=false;colliderSaved=false;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;}
@@ -1122,36 +1153,37 @@ static void updated(void* p,const void* info){
     Pad in=readFrame(menuEdges,released,gripSelection);
     const unsigned queuedNative=menuEdges;
     unsigned nativeBits=in.bits,unityBits=0,xrBits=0;
-    auto joy=readJoystick();unsigned joystickBits=joy.bits;
-    // Native bridge first, with Unity Gamepad and XR stick clicks as fallback.
+    // Native bridge first; skip Joystick sampling when Gamepad is authoritative.
+    // Keep unobserved channels on their existing fallback routes.
     void* gp=unityPad();
-    if(padL3(gp))unityBits|=64;
-    if(padButton(gp,"get_rightStickButton"))unityBits|=128;
-    if(padButton(gp,"get_rightShoulder"))unityBits|=32;
-    if(padButton(gp,"get_leftShoulder"))unityBits|=16;
+    auto joy=gp?JoySample{}:readJoystick();unsigned joystickBits=joy.bits;
+    if(!(in.known&64)&&padL3(gp))unityBits|=64;
+    if(!(in.known&128)&&padButton(gp,"get_rightStickButton"))unityBits|=128;
+    if(!(in.known&32)&&padButton(gp,"get_rightShoulder"))unityBits|=32;
+    if(!(in.known&16)&&padButton(gp,"get_leftShoulder"))unityBits|=16;
     if(!(in.axes&4))in.lt=gp?padTrigger(gp,"get_leftTrigger"):joy.lt;
     if(!(in.axes&8))in.rt=gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
-    if(get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
-    if(get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
-    auto dpad=call(gp,"get_dpad");
-    if(get<bool>(call(dpad,"get_up"),"get_isPressed"))unityBits|=UpBit;
-    if(get<bool>(call(dpad,"get_down"),"get_isPressed"))unityBits|=DownBit;
-    if(get<bool>(call(dpad,"get_left"),"get_isPressed"))unityBits|=LeftBit;
-    if(get<bool>(call(dpad,"get_right"),"get_isPressed"))unityBits|=RightBit;
-    if(get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))unityBits|=1;
-    if(get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))unityBits|=2;
-    if(padButton(gp,"get_buttonNorth"))unityBits|=8;
-    if(padButton(gp,"get_buttonWest"))unityBits|=4;
+    if(!(in.known&512)&&get<bool>(call(gp,"get_selectButton"),"get_isPressed"))unityBits|=512;
+    if(!(in.known&256)&&get<bool>(call(gp,"get_startButton"),"get_isPressed"))unityBits|=256;
+    auto dpad=((in.known&(UpBit|DownBit|LeftBit|RightBit))!=(UpBit|DownBit|LeftBit|RightBit))?call(gp,"get_dpad"):nullptr;
+    if(!(in.known&UpBit)&&get<bool>(call(dpad,"get_up"),"get_isPressed"))unityBits|=UpBit;
+    if(!(in.known&DownBit)&&get<bool>(call(dpad,"get_down"),"get_isPressed"))unityBits|=DownBit;
+    if(!(in.known&LeftBit)&&get<bool>(call(dpad,"get_left"),"get_isPressed"))unityBits|=LeftBit;
+    if(!(in.known&RightBit)&&get<bool>(call(dpad,"get_right"),"get_isPressed"))unityBits|=RightBit;
+    if(!(in.known&1)&&get<bool>(call(gp,"get_buttonSouth"),"get_isPressed"))unityBits|=1;
+    if(!(in.known&2)&&get<bool>(call(gp,"get_buttonEast"),"get_isPressed"))unityBits|=2;
+    if(!(in.known&8)&&padButton(gp,"get_buttonNorth"))unityBits|=8;
+    if(!(in.known&4)&&padButton(gp,"get_buttonWest"))unityBits|=4;
     // Native observation is per control, never per entire controller.
     // XR fallback is used only when neither Android nor a Unity Gamepad supplies that button.
     if(!gp){
-        if(!(in.known&64)&&xrStickClick(4))xrBits|=64;
-        if(!(in.known&128)&&xrStickClick(5))xrBits|=128;
-        if(!(in.known&1)&&xrFeature(5,"PrimaryButton"))xrBits|=1;
-        if(!(in.known&2)&&xrFeature(5,"SecondaryButton"))xrBits|=2;
-        if(!(in.known&4)&&xrFeature(4,"PrimaryButton"))xrBits|=4;
-        if(!(in.known&8)&&xrFeature(4,"SecondaryButton"))xrBits|=8;
-        if(!(in.known&256)&&xrFeature(4,"MenuButton"))xrBits|=256;
+        if(!((in.known|joy.known)&64)&&xrStickClick(4))xrBits|=64;
+        if(!((in.known|joy.known)&128)&&xrStickClick(5))xrBits|=128;
+        if(!((in.known|joy.known)&1)&&xrFeature(5,"PrimaryButton"))xrBits|=1;
+        if(!((in.known|joy.known)&2)&&xrFeature(5,"SecondaryButton"))xrBits|=2;
+        if(!((in.known|joy.known)&4)&&xrFeature(4,"PrimaryButton"))xrBits|=4;
+        if(!((in.known|joy.known)&8)&&xrFeature(4,"SecondaryButton"))xrBits|=8;
+        if(!((in.known|joy.known)&256)&&xrFeature(4,"MenuButton"))xrBits|=256;
     }
     joystickBits&=~in.known;
     // A Gamepad is authoritative when present; Joystick contributes only
@@ -1226,7 +1258,7 @@ static void updated(void* p,const void* info){
             fps=fpsFromFrames?float(frame-priorFrame)/interval:float(completedUpdates)/interval;
             priorFrame=frame;completedUpdates=0;sampleAt=now;
         }
-        if(!debugEdges&&std::chrono::duration<float>(now-reportAt).count()<.25f)return;
+        if(!debugEdges&&std::chrono::duration<float>(now-reportAt).count()<2.f)return;
         reportAt=now;
         const char* labels[]={"A","B","X","Y","LB","RB","L3","R3","Menu","View","Share","Up","Down","Left","Right","LT","RT"};
         std::string line="Engine: ";
@@ -1246,10 +1278,10 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 07 native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 07 STABLE native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
-        diagnostic(debug.seq,line.c_str());
+        // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
     };
     struct FlushOnExit {decltype(flush)& f;~FlushOnExit(){f();}} onExit{flush};
     if(changedMode)result(ShareBit,menuMode?"MENU MODE ON":"MENU MODE OFF");
@@ -1372,7 +1404,7 @@ static void updated(void* p,const void* info){
         Vec3 climbingVelocity{};
         if(climbVelocity(p,body,cap,head,walking,dt,climbingVelocity)){
             set(body,"set_linearVelocity",climbingVelocity);
-            hand(p,false,head);hand(p,true,head);
+            {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
             put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
             renderView(head,dt,true);previous=in.bits;return;
         }
@@ -1400,7 +1432,7 @@ static void updated(void* p,const void* info){
     }
     set(body,"set_linearVelocity",v);
     if(jumped)LOG("JUMP velocity readback %.3f",get<Vec3>(body,"get_linearVelocity").y);
-    hand(p,false,head);hand(p,true,head);
+    {auto basis=sampleHands(p,head);hand(p,false,head,basis);hand(p,true,head,basis);}
     // The latched grips were applied before locomotion, including climbing frames.
     put(p,"wasLeftHandTouching",false);put(p,"wasRightHandTouching",false);
     renderView(head,dt,true);
@@ -1535,5 +1567,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 07 native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 07 STABLE native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }
