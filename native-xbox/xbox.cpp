@@ -26,7 +26,8 @@ static unsigned pendingMenuEdges=0;
 static JavaVM* vm=nullptr;
 static jclass bridgeClass=nullptr;
 static jmethodID hudMethod=nullptr;
-static bool menuMode=false;
+static bool menuMode=false,menuBConsumed=false;
+static float menuScanClock=0;
 static int chosenId=0;
 
 static std::mutex lock;
@@ -59,7 +60,7 @@ static void hud(bool enabled,float x=-1,float y=-1,float w=0,float h=0){
         if(env->ExceptionCheck())env->ExceptionClear();}
     if(attached)vm->DetachCurrentThread();
 }
-static void closeMenu(){if(menuMode)hud(false);menuMode=false;chosenId=0;}
+static void closeMenu(){if(menuMode)hud(false);menuMode=false;chosenId=0;menuScanClock=0;}
 
 // Only exported IL2CPP APIs for managed lookup/invocation. No fixed game addresses.
 struct Api {
@@ -466,6 +467,8 @@ static void updated(void* p,const void* info){
         menuEdges=0; // do not activate an option on the same frame as mode change
         LOG("Menu mode %s",menuMode?"on":"off");
     }
+    if(!(in.bits&2))menuBConsumed=false;
+    if(menuMode&&(in.bits&2))menuBConsumed=true;
     bool suppressActions=menuMode||bool((in.bits|previous|menuEdges)&ShareBit);
     bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
     if(chord&&!wasChord){closeMenu();viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
@@ -480,7 +483,10 @@ static void updated(void* p,const void* info){
     }
     auto body=field<void*>(p,"playerRigidBody");auto cap=field<void*>(p,"bodyCollider");
     auto head=transform(field<void*>(p,"headCollider"));
-    if(menuMode)menuFrame(head,menuEdges);
+    if(menuMode){
+        menuScanClock+=dt;
+        if(menuEdges||menuScanClock>=.10f){menuScanClock=0;menuFrame(head,menuEdges);}
+    }
     if(field<bool>(p,"disableMovement")||!body||!cap||!head||get<bool>(body,"get_isKinematic",true)){
         stop(p);previous=in.bits;origUpdate(p,info);return;
     }
@@ -547,11 +553,9 @@ static void posed(void* p,const void* info){
 }
 static bool pressed(const void* info){
     // B remains suppressed until release when closing menu mode.
-    static bool blockedB=false;
     bool down=(snapshot().bits&2)!=0;
-    if(menuMode&&down)blockedB=true;
-    if(!down)blockedB=false;
-    if(menuMode||blockedB)return false;
+    if(menuMode&&down)menuBConsumed=true;
+    if(menuMode||menuBConsumed)return false;
     if(active&&nativeMode)return down;
     return origPressed(info);
 }
