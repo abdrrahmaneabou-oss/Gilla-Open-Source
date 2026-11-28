@@ -192,9 +192,9 @@ static void* dynamiteClass=nullptr;
 struct CrouchState {
     void* cap=nullptr;
     void* head=nullptr;
-    float height=0,drop=0;
-    Vec3 center{},baseHead{},lastHead{};
-    bool applied=false;
+    float height=0,drop=0,capReduction=0;
+    Vec3 center{},baseHead{},localDrop{},lastHead{};
+    bool applied=false,capChanged=false;
 };
 static CrouchState duck;
 static void restoreCrouch();
@@ -634,79 +634,109 @@ static bool toggleLamp(){
     auto after=invoke(method(lampClass,"get_Lit",0),nullptr);
     return after&&unbox<bool>(after)==on;
 }
+// Simulate a lower tracked head, independent of capsule shrink capacity.
+static constexpr float CrouchDrop=.42f;
 static void removeHeadDrop(){
     if(!duck.applied||!alive(duck.head))return;
-    Vec3 now=get<Vec3>(duck.head,"get_localPosition");
-    if(length(now+duck.lastHead*(-1.f))<.001f)set(duck.head,"set_localPosition",duck.baseHead);
+    // Restore the exact saved standing pose before original head tracking,
+    // not an accumulated inverse displacement.
+    set(duck.head,"set_localPosition",duck.baseHead);
     duck.applied=false;
 }
 static void applyHeadDrop(){
     if(!crouch||!alive(duck.head))return;
-    // Restore our own preceding offset only. A fresh tracked position is
-    // treated as the new baseline, so successive callbacks cannot accumulate it.
-    removeHeadDrop();
-    Vec3 now=get<Vec3>(duck.head,"get_localPosition"),delta{0,-duck.drop,0};
-    auto parent=call(duck.head,"get_parent");
-    if(alive(parent)){
-        void* a[]={&delta};
-        auto converted=call(parent,"InverseTransformVector",1,a);
-        if(converted)delta=unbox<Vec3>(converted,delta);
-    }
-    duck.baseHead=now;duck.lastHead=now+delta;
-    set(duck.head,"set_localPosition",duck.lastHead);duck.applied=true;
+    // Use a fixed baseline. TrackedPose may run again before rendering;
+    // neither repeated gameplay frames nor tracking callbacks accumulate drop.
+    Vec3 want=duck.baseHead+duck.localDrop;
+    Vec3 now=get<Vec3>(duck.head,"get_localPosition",want);
+    if(length(now+want*(-1.f))>.0001f)set(duck.head,"set_localPosition",want);
+    duck.lastHead=want;duck.applied=true;
 }
 static void restoreCrouch(){
-    removeHeadDrop();
-    if(alive(duck.cap)&&duck.height>0){
-        set(duck.cap,"set_center",duck.center);set(duck.cap,"set_height",duck.height);
+    if(alive(duck.head)&&duck.drop>0)set(duck.head,"set_localPosition",duck.baseHead);
+    if(duck.capChanged&&alive(duck.cap)&&duck.height>0){
+        set(duck.cap,"set_height",duck.height);set(duck.cap,"set_center",duck.center);
     }
     duck=CrouchState{};crouch=false;
 }
+// A missing optional API is not the same as a detected ceiling. Use the
+// original game's raycast overload as a fallback for head clearance.
+static bool crouchBlocked(Vec3 origin,float radius,float distance,int mask){
+    if(distance<=.001f||!mask)return false;
+    Vec3 up{0,1,0};int ignore=1;
+    if(cameraCast){
+        void* a[]={&origin,&radius,&up,&distance,&mask,&ignore};
+        auto answer=invoke(cameraCast,nullptr,a);
+        if(answer)return unbox<bool>(answer);
+    }
+    if(climbRay){
+        alignas(16) unsigned char storage[128]={};
+        void* a[]={&origin,&up,storage,&distance,&mask,&ignore};
+        auto answer=invoke(climbRay,nullptr,a);
+        if(answer)return unbox<bool>(answer);
+    }
+    LOG("Crouch clearance API unavailable");
+    return false;
+}
 static bool canStand(void* p){
-    if(!crouch||!alive(duck.cap)||!alive(duck.head))return true;
-    if(!cameraCast)return false;
-    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34,ignore=1;
-    if(!mask)return false;
-    Vec3 up{0,1,0},origin=get<Vec3>(duck.head,"get_position");
+    if(!crouch||!alive(duck.head))return true;
+    int mask=field<int>(p,"locomotionEnabledLayers",0)&~0x1F34;
+    Vec3 origin=get<Vec3>(duck.head,"get_position");
     auto hc=field<void*>(p,"headCollider");
-    float radius=clamp(get<float>(hc,"get_radius",.13f),.06f,.35f);
-    float distance=duck.drop+.04f;
-    void* a[]={&origin,&radius,&up,&distance,&mask,&ignore};
-    if(unbox<bool>(invoke(cameraCast,nullptr,a),true))return false;
-    auto tr=transform(duck.cap);
-    if(!tr)return false;
-    Vec3 center=get<Vec3>(duck.cap,"get_center");
-    void* ca[]={&center};
-    auto world=call(tr,"TransformPoint",1,ca);
-    if(!world)return false;
+    Vec3 hs=get<Vec3>(duck.head,"get_lossyScale",{1,1,1});
+    float radius=clamp(get<float>(hc,"get_radius",.13f)*std::max({std::abs(hs.x),std::abs(hs.y),std::abs(hs.z)}),.06f,.5f);
+    if(crouchBlocked(origin,radius,duck.drop+.02f,mask))return false;
+    if(!duck.capChanged||!alive(duck.cap))return true;
+    auto tr=transform(duck.cap);if(!tr)return true;
+    Vec3 center=get<Vec3>(duck.cap,"get_center");void* ca[]={&center};
+    auto world=call(tr,"TransformPoint",1,ca);if(!world)return true;
     center=unbox<Vec3>(world);
     Vec3 scale=get<Vec3>(tr,"get_lossyScale",{1,1,1});
     float sy=std::max(.01f,std::abs(scale.y));
     float rr=clamp(get<float>(duck.cap,"get_radius",.25f)*std::max(std::abs(scale.x),std::abs(scale.z)),.06f,1.f);
     float currentHeight=get<float>(duck.cap,"get_height")*sy;
-    origin=center+up*std::max(0.f,currentHeight*.5f-rr);
-    distance=std::max(0.f,duck.height*sy-currentHeight)+.025f;
-    void* bodyArgs[]={&origin,&rr,&up,&distance,&mask,&ignore};
-    return !unbox<bool>(invoke(cameraCast,nullptr,bodyArgs),true);
+    origin=center+Vec3{0,std::max(0.f,currentHeight*.5f-rr),0};
+    return !crouchBlocked(origin,rr,duck.capReduction*sy+.02f,mask);
 }
 static bool setCrouch(void* p,void* cap,void* head,bool wanted){
     if(wanted==crouch)return true;
     if(!wanted){
         if(!canStand(p)){LOG("Stand refused: overhead obstruction");return false;}
-        restoreCrouch();return true;
+        restoreCrouch();LOG("Stand: original head and capsule restored");return true;
     }
-    if(!alive(cap)||!alive(head)||get<int>(cap,"get_direction",-1)!=1||!cameraCast)return false;
-    float h=get<float>(cap,"get_height"),r=get<float>(cap,"get_radius");
-    Vec3 scale=get<Vec3>(transform(cap),"get_lossyScale",{1,1,1});
-    float sy=std::max(.01f,std::abs(scale.y));
-    if(h<=0||r<=0)return false;
-    float reduction=std::min(.42f/sy,std::max(0.f,h-2*r-.025f));
-    if(reduction<.03f)return false;
-    duck.cap=cap;duck.head=head;duck.height=h;duck.center=get<Vec3>(cap,"get_center");
-    duck.drop=reduction*sy;crouch=true;sprint=false;
-    Vec3 center=duck.center;center.y-=reduction*.5f;
-    set(cap,"set_height",h-reduction);set(cap,"set_center",center);
-    applyHeadDrop();LOG("Crouch enabled, drop=%f",duck.drop);return true;
+    if(!alive(head)){LOG("Crouch refused: no tracked head");return false;}
+    duck=CrouchState{};
+    duck.head=head;duck.baseHead=get<Vec3>(head,"get_localPosition");
+    duck.drop=CrouchDrop;duck.localDrop={0,-duck.drop,0};
+    auto parent=call(head,"get_parent");
+    if(alive(parent)){
+        void* a[]={&duck.localDrop};
+        auto converted=call(parent,"InverseTransformVector",1,a);
+        if(converted)duck.localDrop=unbox<Vec3>(converted,duck.localDrop);
+    }
+    // A short or spherical capsule may not have any legal height reduction.
+    // Do not refuse head crouch in that case and never reduce its radius.
+    // Avoid resizing a capsule attached to the lowered head hierarchy.
+    if(alive(cap)&&get<int>(cap,"get_direction",-1)==1){
+        auto tr=transform(cap);bool followsHead=false;
+        for(auto t=tr;t;t=call(t,"get_parent")){if(t==head){followsHead=true;break;}}
+        float h=get<float>(cap,"get_height"),r=get<float>(cap,"get_radius");
+        Vec3 scale=get<Vec3>(tr,"get_lossyScale",{1,1,1});
+        float sy=std::max(.01f,std::abs(scale.y));
+        float reduction=std::min(duck.drop/sy,std::max(0.f,h-2*r));
+        if(!followsHead&&h>0&&r>0&&reduction>.001f){
+            duck.cap=cap;duck.height=h;duck.center=get<Vec3>(cap,"get_center");
+            set(cap,"set_height",h-reduction);
+            // Read back the actual reduction in case Unity clamps the height.
+            duck.capReduction=clamp(h-get<float>(cap,"get_height",h),0,reduction);
+            duck.capChanged=duck.capReduction>.0001f;
+            if(duck.capChanged){Vec3 center=duck.center;center.y-=duck.capReduction*.5f;set(cap,"set_center",center);}
+        }
+    }
+    crouch=true;sprint=false;sprintMoved=false;sprintNeutralTime=0;
+    applyHeadDrop();
+    LOG("Crouch: head drop %.3f m, capsule reduction %.3f (local)",duck.drop,duck.capReduction);
+    return true;
 }
 static Vec3 cross(Vec3 a,Vec3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 struct SurfaceHit {Vec3 point{},normal{};float distance=0;};
@@ -1122,7 +1152,7 @@ static void updated(void* p,const void* info){
     if(!suppressActions){
         if(actionEdges&2){
             if(climb.on)result(2,"BLOCKED / CLIMBING");
-            else if(setCrouch(p,cap,head,!crouch))result(2,crouch?"CROUCH state ON":"CROUCH state OFF");
+            else if(setCrouch(p,cap,head,!crouch))result(2,crouch?"CROUCH 42cm":"STAND original pose restored");
             else result(2,"CROUCH / STAND refused");
         }
         if(actionEdges&16){bool ok=toggleLamp();result(16,ok?"LAMP state changed":"LAMP refused / unavailable");}
