@@ -1493,7 +1493,7 @@ static void updated(void* p,const void* info){
         static auto lastLog=Clock::time_point{};
         if(debugEdges||std::chrono::duration<float>(now-lastLog).count()>=2.f){
             lastLog=now;
-            LOG("CONTROL 12 ORIGINAL HANDS native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
+            LOG("CONTROL 13 ANALOG FLOOR native=%05X gamepad=%05X joystick=%05X xr=%05X merged=%05X edge=%05X seq=%u axes=%X known=%05X | %s",
                 nativeBits,unityBits,joystickBits,xrBits,in.bits,debugEdges,in.rawSequence,in.axes,in.known,line.c_str());
         }
         // Logcat only: no JNI attach/detach or Android view refresh in gameplay.
@@ -1917,5 +1917,5 @@ static void install(){
 }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm,void*){
     vm=javaVm;
-    LOG("XBOX CONTROL 12 ORIGINAL HANDS native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
+    LOG("XBOX CONTROL 13 ANALOG FLOOR native library loaded");int rc=shadowhook_init(SHADOWHOOK_MODE_UNIQUE,false);if(rc==0)std::thread(install).detach();else LOG("ShadowHook initialization error %d",rc);return JNI_VERSION_1_6;
 }

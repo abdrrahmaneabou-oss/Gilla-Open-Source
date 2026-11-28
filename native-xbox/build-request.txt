@@ -1,2 +1,2 @@
-Build CONTROL 12 ORIGINAL HANDS — exact rollback of angular recenter only
-Delta base run: 46183377879
+Build CONTROL 13 ANALOG FLOOR — proportional LT/RT, sensitivity curve and downward capsule extension
+Delta base run: 46184526372
