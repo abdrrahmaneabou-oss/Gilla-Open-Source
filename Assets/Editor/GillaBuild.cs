@@ -11,6 +11,34 @@ public static class GillaBuild
 {
     public static readonly string Output = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Build", "GillaRedux-Xbox.apk"));
 
+    // Unity Build Automation invokes this hook before its own player export.
+    // Do not call BuildPipeline.BuildPlayer here or change cloud signing credentials.
+    public static void PrepareCloud()
+    {
+        if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.Android)
+            throw new BuildFailedException("Xbox cloud build must target Android.");
+
+        PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
+        PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+        PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel29;
+        PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.gillaredux.stripes.xbox");
+        PlayerSettings.productName = "Gilla Redux Xbox";
+        EditorUserBuildSettings.buildAppBundle = false;
+        GillaXRSetup.Android();
+        GillaLightmapSetup.Apply();
+
+        var xr = UnityEngine.XR.OpenXR.OpenXRSettings.GetSettingsForBuildTargetGroup(BuildTargetGroup.Android);
+        if (xr == null)
+            throw new BuildFailedException("Android OpenXR settings are missing.");
+        var settings = UnityEditor.XR.Management.XRGeneralSettingsPerBuildTarget.XRGeneralSettingsForBuildTarget(BuildTargetGroup.Android);
+        if (settings == null || settings.Manager == null ||
+            !settings.Manager.activeLoaders.Any(loader => loader != null && loader.GetType().FullName == "UnityEngine.XR.OpenXR.OpenXRLoader"))
+            throw new BuildFailedException("Android OpenXR loader is missing.");
+
+        AssetDatabase.SaveAssets();
+        Debug.Log("[GillaBuild] Cloud pre-export ready: Android ARM64 IL2CPP, APK, Vulkan/OpenXR, restored lightmaps.");
+    }
+
     [MenuItem("Gilla/Build Quest APK")]
     public static void Apk()
     {
