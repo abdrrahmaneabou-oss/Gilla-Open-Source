@@ -1449,6 +1449,10 @@ static void updated(void* p,const void* info){
     float unityRT=((in.axes&32)&&pressure[1].source!=2)?-1.f:gp?padTrigger(gp,"get_rightTrigger"):joy.rt;
     if(fractionalTrigger(unityLT))unityPressureProof|=1;
     if(fractionalTrigger(unityRT))unityPressureProof|=2;
+    // A lost Android owner means actual removal/clear, not a partial
+    // motion event (Java preserves the validity bit for partial events).
+    if(pressure[0].source==1&&!(in.axes&16))pressure[0]={};
+    if(pressure[1].source==1&&!(in.axes&32))pressure[1]={};
     float androidLT=in.lt,androidRT=in.rt;auto pressureNow=MonoClock::now();
     in.lt=pressure[0].update(in.lt,(in.axes&20)==20,unityLT,bool(unityPressureProof&1),pressureNow);
     in.rt=pressure[1].update(in.rt,(in.axes&40)==40,unityRT,bool(unityPressureProof&2),pressureNow);
@@ -1885,7 +1889,9 @@ static void snapped(void* p,const void* info){if(!active)origSnap(p,info);}
 // the local controller-driven hand targets; unrelated objects and inactive
 // VR retain the original behavior.
 static void posed(void* p,const void* info){
-    if(scopedCamera&&active)return; // render scope must never feed back into tracked poses
+    // Do not change the displaced local head during its scoped XR draw.
+    if(scopedCamera&&active&&p&&localPlayer&&field<int>(p,"node",-1)==3&&
+       transform(p)==transform(field<void*>(localPlayer,"headCollider")))return;
     if(active&&p&&localPlayer){
         auto tr=transform(p);
         int node=field<int>(p,"node",-1);
