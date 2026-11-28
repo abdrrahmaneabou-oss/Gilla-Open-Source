@@ -20,6 +20,8 @@ import java.util.Locale;
 /** Local input only. Never modifies networking or the original APK's resources. */
 public final class PadBridge {
     private static boolean loaded;
+    private static final String BUILD="XBOX XR-DIAG 04";
+    private static String nativeStatus="NOT LOADED";
     private static final SparseIntArray keyStates=new SparseIntArray();
     private static final SparseArray<float[]> motionStates=new SparseArray<>();
     private static final SparseIntArray hats=new SparseIntArray();
@@ -49,15 +51,19 @@ public final class PadBridge {
     private static native void nativeClear();
     private PadBridge() {}
     public static synchronized void init(Activity a) {
-        if (!loaded) {
-            try { System.loadLibrary("XboxControl"); loaded = true; }
-            catch (Throwable e) { android.util.Log.e("GillaXbox","Native load failed",e); return; }
-        }
         activity = new WeakReference<>(a);
-        nativeUiInit();
+        if (!loaded) {
+            try { System.loadLibrary("XboxControl"); loaded = true;nativeStatus="LOADED"; }
+            catch (Throwable e) { nativeStatus="LOAD FAILED: "+e.getClass().getSimpleName();android.util.Log.e("GillaXbox","Native load failed",e); }
+        }
+        if(loaded){
+            try{nativeUiInit();}catch(Throwable e){nativeStatus="JNI INIT FAILED";android.util.Log.e("GillaXbox","UI init failed",e);}
+        }
+        android.util.Log.i("GillaXbox",BUILD+" "+nativeStatus+" activity="+a.getClass().getName());
+        android.widget.Toast.makeText(a,BUILD+" | "+nativeStatus,android.widget.Toast.LENGTH_LONG).show();
         lastEngineReport=0;engineReport="Engine: waiting for Unity update";
         uiHandler.removeCallbacks(watchdog);uiHandler.post(watchdog);
-        if (manager == null) {
+        if (loaded && manager == null) {
             manager = (InputManager)a.getSystemService(Context.INPUT_SERVICE);
             if (manager != null) manager.registerInputDeviceListener(new InputManager.InputDeviceListener() {
                 public void onInputDeviceAdded(int id) {}
@@ -215,16 +221,18 @@ public final class PadBridge {
             }
             if(a.isFinishing()||a.isDestroyed())return;
             ViewGroup root=a.findViewById(android.R.id.content);if(root==null)return;
-            if(diagnostic==null||diagnostic.getContext()!=a){
+            if(diagnostic==null||diagnostic.getContext()!=a||diagnostic.getParent()!=root){
                 diagnostic=new DiagnosticOverlay(a);
                 FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.LEFT);
                 lp.topMargin=(int)(8*a.getResources().getDisplayMetrics().density);
                 lp.leftMargin=(int)(8*a.getResources().getDisplayMetrics().density);
-                root.addView(diagnostic,lp);
+                if(diagnostic.getParent() instanceof ViewGroup)((ViewGroup)diagnostic.getParent()).removeView(diagnostic);
+                root.addView(diagnostic,lp);diagnostic.setElevation(1000f);diagnostic.setTranslationZ(1000f);
             }
             String status=count==0?"Android: no key yet":raw==0?"Android: UNMAPPED "+name:
                 "Android: "+name+" RECEIVED #"+count;
-            String body="XBOX DEBUG\n"+status+"\n"+key+"\n";
+            if(diagnostic.getVisibility()==View.VISIBLE)diagnostic.bringToFront();
+            String body=BUILD+" | "+nativeStatus+"\n"+status+"\n"+key+"\n";
             if(count>seq&&raw!=0)body+="Engine: waiting for Android #"+count+"\n";
             long age=last==0?0:android.os.SystemClock.elapsedRealtime()-last;
             String health=!a.hasWindowFocus()?"PAUSED / NO FOCUS":last==0?"WAITING":age>1500?"STALLED / "+age+" ms":age>750?"SLOW / "+age+" ms":"RUNNING";
