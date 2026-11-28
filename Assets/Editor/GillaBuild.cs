@@ -30,7 +30,9 @@ public static class GillaBuild
         var xr = UnityEngine.XR.OpenXR.OpenXRSettings.GetSettingsForBuildTargetGroup(BuildTargetGroup.Android);
         if (xr == null)
             throw new BuildFailedException("Android OpenXR settings are missing.");
-        var settings = UnityEditor.XR.Management.XRGeneralSettingsPerBuildTarget.XRGeneralSettingsForBuildTarget(BuildTargetGroup.Android);
+        UnityEditor.XR.Management.XRGeneralSettingsPerBuildTarget perTarget;
+        EditorBuildSettings.TryGetConfigObject(UnityEngine.XR.Management.XRGeneralSettings.k_SettingsKey, out perTarget);
+        var settings = perTarget != null ? perTarget.SettingsForBuildTarget(BuildTargetGroup.Android) : null;
         if (settings == null || settings.Manager == null ||
             !settings.Manager.activeLoaders.Any(loader => loader != null && loader.GetType().FullName == "UnityEngine.XR.OpenXR.OpenXRLoader"))
             throw new BuildFailedException("Android OpenXR loader is missing.");
