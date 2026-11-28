@@ -1,2 +1,3 @@
-Requested corrected controller diagnostic build
-Controller source: 693e489c73b3c1b0a88569e7474aec6b3cbfb23e
+Build XR-DIAG 04 with verified delta
+Controller source: 0abc3ed1bf4073b9339199fd36a9cbda73f57ffc
+Delta base run: 46167015231

@@ -7,6 +7,7 @@ on:
     paths: ['native-xbox/build-request.txt']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: native-xbox-${{ github.ref }}
   cancel-in-progress: true
@@ -93,5 +94,43 @@ jobs:
         with:
           name: GillaRedux-Xbox-Native
           path: output/GillaRedux-Xbox-Native.apk
+          compression-level: 0
+          retention-days: 14
+      - name: Produce verified XDelta update
+        shell: bash
+        run: |
+          set -euo pipefail
+          OLD=$(sed -n 's/^Delta base run: //p' native-xbox/build-request.txt)
+          if [ -z "$OLD" ]; then
+            echo "No delta base requested"
+            exit 0
+          fi
+          [[ "$OLD" =~ ^[0-9]+$ ]]
+          mkdir -p work/delta-base delta
+          gh run download "$OLD" --repo "$GITHUB_REPOSITORY" --name GillaRedux-Xbox-Native --dir work/delta-base
+          sudo apt-get update -qq
+          sudo apt-get install -y xdelta3
+          SRC=work/delta-base/GillaRedux-Xbox-Native.apk
+          DST=output/GillaRedux-Xbox-Native.apk
+          PATCH="delta/Gilla-$OLD-to-$GITHUB_RUN_ID.xdelta"
+          xdelta3 -e -S none -D -A -B 536870912 -s "$SRC" "$DST" "$PATCH"
+          xdelta3 -d -D -R -s "$SRC" "$PATCH" work/reconstructed.apk
+          cmp "$DST" work/reconstructed.apk
+          {
+            echo "Verified: reconstructed APK is byte-identical to target."
+            echo "Source run: $OLD"
+            echo "Target run: $GITHUB_RUN_ID"
+            echo "Source SHA256: $(sha256sum "$SRC" | cut -d' ' -f1)"
+            echo "Target SHA256: $(sha256sum "$DST" | cut -d' ' -f1)"
+            echo "Reconstructed SHA256: $(sha256sum work/reconstructed.apk | cut -d' ' -f1)"
+            echo "Patch SHA256: $(sha256sum "$PATCH" | cut -d' ' -f1)"
+            echo "Target bytes: $(stat -c%s "$DST")"
+            echo "Patch bytes: $(stat -c%s "$PATCH")"
+          } | tee delta/verification.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gilla-Xdelta-Verified
+          path: delta/
+          if-no-files-found: ignore
           compression-level: 0
           retention-days: 14
