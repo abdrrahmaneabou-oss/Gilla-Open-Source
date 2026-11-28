@@ -23,7 +23,7 @@ struct Quat { float x=0,y=0,z=0,w=1; };
 // Unity Matrix4x4 value type: four contiguous columns, 16 floats.
 struct Mat4 { float m[16]={}; };
 static_assert(sizeof(Mat4)==64,"Unity Matrix4x4 layout");
-struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0,rawSequence=0,rawBit=0; bool present=false; };
+struct Pad { float x=0,y=0,rx=0,ry=0,lt=0,rt=0; unsigned bits=0,known=0,axes=0,rawSequence=0,rawBit=0; bool present=false,modeChord=false; };
 static Pad input;
 static constexpr unsigned ShareBit=1024, UpBit=2048, DownBit=4096, LeftBit=8192, RightBit=16384;
 static constexpr unsigned MenuBits=ShareBit|UpBit|DownBit|LeftBit|RightBit|3;
@@ -48,7 +48,7 @@ static Pad readFrame(unsigned& edges,unsigned& released,unsigned& selected,unsig
 static bool finite(float f){return std::isfinite(f);}
 static float clamp(float x,float lo,float hi){return finite(x)?std::clamp(x,lo,hi):0.f;}
 static Pad snapshot(){std::lock_guard<std::mutex> g(lock);return input;}
-extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes,jint bits,jint known,jint sequence,jint rawBit){
+extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState(JNIEnv*,jclass,jfloat x,jfloat y,jfloat rx,jfloat ry,jfloat lt,jfloat rt,jint axes,jint bits,jint known,jint sequence,jint rawBit,jboolean modeChord){
     std::lock_guard<std::mutex> g(lock);
     unsigned rising=unsigned(bits)&~input.bits;
     pendingMenuEdges|=rising&QueuedBits;
@@ -60,7 +60,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeState
         // Bits 2/3 record which analog channels were actually provided.
         pendingGripSelection=(nativeLeftAim?1u:0u)|(nativeRightAim?2u:0u)|((unsigned(axes)&12u));
     }
-    input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known)};
+    input=Pad{clamp(x,-1,1),clamp(y,-1,1),clamp(rx,-1,1),clamp(ry,-1,1),clamp(lt,0,1),clamp(rt,0,1),unsigned(bits),unsigned(known),unsigned(axes),unsigned(sequence),unsigned(rawBit),bool(axes||known),bool(modeChord)};
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gillaredux_xbox_PadBridge_nativeClear(JNIEnv*,jclass){
     std::lock_guard<std::mutex> g(lock);++inputResetSerial;input=Pad{};pendingMenuEdges=0;pendingGripSelection=0;pendingReleased=0;nativeLeftAim=nativeRightAim=false;
@@ -191,7 +191,7 @@ struct ClimbState {
 };
 static ClimbState climb;
 static constexpr float ClimbSpeed=2.f,ClimbRange=1.05f,ClimbGap=.48f;
-static void endClimb();
+static void endClimb(bool neutralize=true);
 static void* originalPlayerMethod=nullptr;
 using Frame=void(*)(void*,const void*);
 using Press=bool(*)(const void*);
@@ -689,16 +689,16 @@ static bool writeVelocity(void* body,Vec3 v){
 static void stop(void* p,bool neutralize=true,bool reinitialize=true){
     // Inactive frames must not repeatedly clear hands/camera or invoke Unity.
     if(!active&&!colliderSaved&&!climb.on&&!duck.head&&!baseCam&&!closedHands)return;
-    endClimb();restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;
-    if(active&&alive(p)){
+    endClimb(neutralize);restoreCrouch();resetGrip();destroyThird();viewArmed=false;resetHands();jumpBuffer=0;
+    // Restore geometry before reinitializing the original locomotion.
+    if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
+    if(active&&(neutralize||reinitialize)&&alive(p)){
         auto body=field<void*>(p,"playerRigidBody");
         if(neutralize&&body&&!get<bool>(body,"get_isKinematic",true)){Vec3 v;if(readVelocity(body,v)){v.x=v.z=0;writeVelocity(body,v);}}
         // Do not allocate a new original velocity history while the rig is
         // disabled, being destroyed, or missing its components.
-        if(reinitialize&&body&&field<void*>(p,"headCollider")&&field<void*>(p,"leftHandFollower")&&field<void*>(p,"rightHandFollower"))call(p,"InitializeValues");
+        if(reinitialize&&body&&!field<bool>(p,"disableMovement")&&field<void*>(p,"headCollider")&&field<void*>(p,"leftHandFollower")&&field<void*>(p,"rightHandFollower")&&field<void*>(p,"leftHandTransform")&&field<void*>(p,"rightHandTransform"))call(p,"InitializeValues");
     }
-    // Restore only the collider that we actually changed.
-    if(colliderSaved&&alive(savedCollider)){set(savedCollider,"set_isTrigger",origTrigger);set(savedCollider,"set_enabled",origEnabled);}
     savedCollider=nullptr;active=false;nativeMode=false;colliderSaved=false;bridgeTime=0;sprint=crouch=false;LOG("Original locomotion restored");
 }
 struct Bounds3 {Vec3 center,extents;};
@@ -989,10 +989,10 @@ static float clearTravel(void* body,Vec3 direction,float dist){
     auto hit=api.value_box(hitClass,storage);
     return hit?clamp(get<float>(hit,"get_distance")-.025f,0,dist):0;
 }
-static void endClimb(){
+static void endClimb(bool neutralize){
     if(climb.on&&alive(climb.body)){
         set(climb.body,"set_useGravity",climb.gravity);
-        if(!get<bool>(climb.body,"get_isKinematic",true))set(climb.body,"set_linearVelocity",Vec3{});
+        if(neutralize&&!get<bool>(climb.body,"get_isKinematic",true))set(climb.body,"set_linearVelocity",Vec3{});
         LOG("Climb ended; original gravity restored");
     }
     climb=ClimbState{};
@@ -1163,6 +1163,29 @@ static void hand(void* p,bool right,void* head,const HandBasis& basis){
         void* a[]={follower,&target};call(p,"FollowerToHand",2,a);
     }else set(follower,"set_position",target);
 }
+// Native walking replaces Player.Update, so its private VR pose history
+// otherwise becomes increasingly distant from the real rig. Turn() uses
+// that history for collision sweeps; synchronize it before invoking Turn.
+static void syncOriginalPose(void* p,void* head){
+    auto copyPosition=[&](void* tr,const char* name){
+        auto raw=call(tr,"get_position");if(!raw)return;
+        auto v=unbox<Vec3>(raw);if(validVelocity(v))put(p,name,v);
+    };
+    copyPosition(transform(p),"lastPosition");
+    copyPosition(head,"lastHeadPosition");
+    copyPosition(field<void*>(p,"leftHandFollower"),"lastLeftHandPosition");
+    copyPosition(field<void*>(p,"rightHandFollower"),"lastRightHandPosition");
+    for(int h=0;h<2;h++){
+        auto tr=field<void*>(p,h?"rightHandTransform":"leftHandTransform");
+        auto raw=call(tr,"get_rotation");if(!raw)continue;
+        auto q=unbox<Quat>(raw);
+        if(finite(q.x)&&finite(q.y)&&finite(q.z)&&finite(q.w))
+            put(p,h?"lastRightTurn":"lastLeftTurn",q);
+    }
+}
+static bool confirmedModeChord(bool nativeChord,unsigned nativeKnown,unsigned unityBits,unsigned joystickBits){
+    return nativeChord||(!(nativeKnown&768u)&&((unityBits&768u)==768u||(joystickBits&768u)==768u));
+}
 static unsigned locomotionEdges(unsigned edges,bool bufferedJump){
     unsigned motion=edges&(2u|8u|4u|64u);
     unsigned winner=(motion&2u)||bufferedJump?2u:(motion&8u)?8u:(motion&4u)?4u:(motion&64u)?64u:0u;
@@ -1187,7 +1210,10 @@ static void updated(void* p,const void* info){
     // steal input ownership or reset the active rig.
     auto instance=invoke(method(playerClass,"get_Instance",0),nullptr);
     if(instance&&instance!=p){origUpdate(p,info);return;}
+    static MonoClock::time_point chordSince{};
+    static bool chordLatched=false;
     if(p!=localPlayer){
+        chordSince=MonoClock::time_point{};chordLatched=false;
         stop(localPlayer,false,false);closeMenu();resetHands();viewArmed=false;jumpBuffer=0;
         localPlayer=p;manualOff=false;previous=0;bridgeTime=0;sprint=crouch=false;
         activateAfter=MonoClock::time_point{};
@@ -1196,7 +1222,7 @@ static void updated(void* p,const void* info){
     Pad in=readFrame(menuEdges,released,gripSelection,reset);
     static unsigned seenReset=0;
     if(reset!=seenReset){
-        seenReset=reset;stop(p,true,true);closeMenu();previous=0;bridgeTime=0;
+        seenReset=reset;chordSince=MonoClock::time_point{};chordLatched=false;stop(p,true,true);closeMenu();previous=0;bridgeTime=0;
         activateAfter=MonoClock::now()+std::chrono::milliseconds(250);
         LOG("INPUT reset generation %u; fresh native sample=%d",reset,in.present);
         if(!in.present){origUpdate(p,info);return;}
@@ -1256,8 +1282,19 @@ static void updated(void* p,const void* info){
     if(!(in.bits&2))menuBConsumed=false;
     if(menuMode&&(in.bits&2))menuBConsumed=true;
     bool suppressActions=wasMenu||menuMode||changedMode||bool((in.bits|previous)&ShareBit);
-    bool chord=(in.bits&768)==768,wasChord=(previous&768)==768;
-    if(chord&&!wasChord){closeMenu();viewArmed=false;manualOff=!manualOff;if(manualOff)stop(p);}
+    // A merged Menu from one device and View from another must never
+    // silently disable the controller. Require a deliberate same-source hold.
+    bool chord=confirmedModeChord(in.modeChord,in.known,unityBits,joystickBits);
+    if(!chord){chordSince=MonoClock::time_point{};chordLatched=false;}
+    else{
+        auto now=MonoClock::now();
+        if(chordSince==MonoClock::time_point{})chordSince=now;
+        if(!chordLatched&&now-chordSince>=std::chrono::milliseconds(250)){
+            chordLatched=true;closeMenu();viewArmed=false;manualOff=!manualOff;
+            LOG("INPUT deliberate mode chord; manualOff=%d",manualOff);
+            if(manualOff)stop(p);
+        }
+    }
     if(in.bits&256)viewArmed=false;
     if(!in.present&&nativeMode){stop(p);closeMenu();previous=0;activateAfter=MonoClock::now()+std::chrono::milliseconds(250);origUpdate(p,info);return;}
     float dt=clamp(unbox<float>(invoke(method(timeClass,"get_deltaTime",0),nullptr),.016f),0,.05f);
@@ -1369,7 +1406,7 @@ static void updated(void* p,const void* info){
     bool ready=body&&cap&&head&&!get<bool>(body,"get_isKinematic",true);
     if(disabled||!ready){
         for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / PLAYER NOT READY");
-        if(active)LOG("INPUT suspended: disableMovement=%d rigReady=%d",disabled,ready);
+        if(active){LOG("INPUT suspended: disableMovement=%d rigReady=%d",disabled,ready);if(ready)syncOriginalPose(p,head);}
         stop(p,false,false);previous=in.bits;origUpdate(p,info);return;
     }
     if(active&&cap!=savedCollider){stop(p,false,false);previous=in.bits;origUpdate(p,info);return;}
@@ -1381,7 +1418,7 @@ static void updated(void* p,const void* info){
         active=true;nativeMode=in.present;sprint=crouch=false;
         LOG("Xbox mode: %s",nativeMode?"Android native input":"XR left stick");
     }
-    if(!active||chord){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
+    if(!active){for(unsigned bit:{1u,2u,4u,8u,16u,32u,64u,128u,512u})if(debugEdges&bit)result(bit,"BLOCKED / XBOX MODE OFF");previous=in.bits;origUpdate(p,info);return;}
     if(in.present)nativeMode=true;
     if(suppressActions)jumpBuffer=0;
     unsigned motionEdges=suppressActions?0:locomotionEdges(actionEdges,jumpBuffer>0);
@@ -1460,7 +1497,7 @@ static void updated(void* p,const void* info){
     }else{sprintMoved=false;sprintNeutralTime=0;}
     if(std::abs(camera.x)>.001f){
         float turn=camera.x*YawRate*dt;
-        void* a[]={&turn};call(p,"Turn",1,a);
+        if(std::abs(turn)>.0001f){syncOriginalPose(p,head);void* a[]={&turn};call(p,"Turn",1,a);}
     }
     pitch=clamp(pitch-camera.y*PitchRate*dt,-PitchLimit,PitchLimit);
     applyPitch(head);

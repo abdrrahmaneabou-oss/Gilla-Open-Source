@@ -1,2 +1,2 @@
-Build CONTROL 08 RELIABILITY — input ownership and recovery audit
+Build CONTROL 08 RELIABILITY — final pose-history and mode-chord audit
 Delta base run: 46179167815

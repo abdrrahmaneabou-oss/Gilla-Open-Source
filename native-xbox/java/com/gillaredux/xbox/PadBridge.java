@@ -47,7 +47,7 @@ public final class PadBridge {
     private static MenuOverlay overlay;
     private static native void nativeUiInit();
     private static InputManager manager;
-    private static native void nativeState(float x,float y,float rx,float ry,float lt,float rt,int axes,int bits,int known,int sequence,int rawBit);
+    private static native void nativeState(float x,float y,float rx,float ry,float lt,float rt,int axes,int bits,int known,int sequence,int rawBit,boolean modeChord);
     private static native void nativeClear();
     private PadBridge() {}
     public static synchronized void init(Activity a) {
@@ -95,7 +95,7 @@ public final class PadBridge {
     }
     private static final float[] sentAxes=new float[6];
     private static int sentFlags,sentButtons,sentKnown,sentSequence,sentRaw;
-    private static boolean sentValid;
+    private static boolean sentValid,sentModeChord;
     private static void publishButtons(){
         // All axes, held buttons and the raw sequence enter native code as one snapshot.
         float[] l=motionStates.get(axisDevices[0]),r=motionStates.get(axisDevices[1]),lt=motionStates.get(axisDevices[2]),rt=motionStates.get(axisDevices[3]);
@@ -107,10 +107,12 @@ public final class PadBridge {
         float left=triggerValue(lt==null?0:lt[4],lt!=null&&(analogSeen.get(axisDevices[2])&4)!=0,(b&L2)!=0);
         float right=triggerValue(rt==null?0:rt[5],rt!=null&&(analogSeen.get(axisDevices[3])&8)!=0,(b&R2)!=0);
         int bits=b|combined(hats);
-        if(sentValid&&sentFlags==flags&&sentButtons==bits&&sentKnown==knownBits&&sentSequence==keyCount&&sentRaw==rawBit&&
+        boolean modeChord=false;
+        for(int i=0;i<keyStates.size();i++)if((keyStates.valueAt(i)&768)==768){modeChord=true;break;}
+        if(sentValid&&sentModeChord==modeChord&&sentFlags==flags&&sentButtons==bits&&sentKnown==knownBits&&sentSequence==keyCount&&sentRaw==rawBit&&
            sentAxes[0]==x&&sentAxes[1]==y&&sentAxes[2]==rx&&sentAxes[3]==ry&&sentAxes[4]==left&&sentAxes[5]==right)return;
-        nativeState(x,y,rx,ry,left,right,flags,bits,knownBits,keyCount,rawBit);
-        sentValid=true;sentFlags=flags;sentButtons=bits;sentKnown=knownBits;sentSequence=keyCount;sentRaw=rawBit;
+        nativeState(x,y,rx,ry,left,right,flags,bits,knownBits,keyCount,rawBit,modeChord);
+        sentValid=true;sentModeChord=modeChord;sentFlags=flags;sentButtons=bits;sentKnown=knownBits;sentSequence=keyCount;sentRaw=rawBit;
         sentAxes[0]=x;sentAxes[1]=y;sentAxes[2]=rx;sentAxes[3]=ry;sentAxes[4]=left;sentAxes[5]=right;
     }
     // Pure helpers covered by the host-side regression test.
