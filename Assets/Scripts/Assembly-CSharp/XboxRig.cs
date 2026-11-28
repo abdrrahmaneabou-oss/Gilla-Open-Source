@@ -305,7 +305,7 @@ public sealed class XboxRig : MonoBehaviour
         if (right ? rig.rightHandDisabled || !input.rb || GillaHands.Holding(1)!=null :
                     rig.leftHandDisabled || !input.lb || GillaHands.Holding(0)!=null) return false;
         Quaternion flat=transform.rotation*Quaternion.Euler(0f,yaw,0f);
-        Vector3 origin=head.position + flat*new Vector3(right?.23f:-.23f,-.22f,0f);
+        Vector3 origin=head.position + flat*new Vector3(right ? .23f : -.23f,-.22f,0f);
         Vector3 forward=Vector3.ProjectOnPlane(head.forward,Vector3.up).normalized;
         if (!SolidCast(origin,.065f,forward,Reach*.92f,SolidMask,out hit)) return false;
         return Mathf.Abs(hit.normal.y)<.65f && Vector3.Dot(hit.normal,forward)<-.25f;
@@ -391,7 +391,7 @@ public sealed class XboxRig : MonoBehaviour
         bool disabled=right?rig.rightHandDisabled:rig.leftHandDisabled;
         float length=Mathf.Lerp(.42f,Mathf.Min(Reach*.86f,1.15f),Mathf.Clamp01(reach));
         float swing=(!climbMode && !(right?input.rb:input.lb)) ? Mathf.Sin(Time.time*(sprint?12f:8f)+(right?Mathf.PI:0))*move.magnitude*.07f : 0f;
-        Vector3 desired=disabled?head.position:head.position+head.rotation*new Vector3(right?.24f:-.24f,-.31f+swing,length);
+        Vector3 desired=disabled?head.position:head.position+head.rotation*new Vector3(right ? .24f : -.24f,-.31f+swing,length);
         if(contact&&!disabled && Vector3.Distance(head.position,point)<=Reach) desired=point;
         else if(!disabled && SolidCast(head.position,.045f,desired-head.position,Vector3.Distance(head.position,desired),SolidMask,out RaycastHit hit))
             desired=hit.point+hit.normal*.045f;
