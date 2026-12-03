@@ -77,6 +77,7 @@ namespace GorillaLocomotion
                 _instance = this;
             }
             InitializeValues();
+            if (_instance == this) XboxRig.Attach(this);
         }
 
         public Vector3 HandNow(bool right)

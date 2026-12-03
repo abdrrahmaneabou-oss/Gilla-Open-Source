@@ -131,6 +131,7 @@ public class GillaHeadlamp : MonoBehaviour
 
 	private static bool Pressed()
 	{
+		if (XboxRig.Active) return !GillaDynamite.InHand(1) && XboxRig.LampPressed;
 		bool value = false;
 		bool result;
 		if (GillaDynamite.InHand(1 /* ? */))
